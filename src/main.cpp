@@ -1,4 +1,5 @@
 #include "common/archive.h"
+#include "common/archiveReader.h"
 #include "common/common.h"
 #include "common/file.h"
 #include "common/stringUtils.h"
@@ -21,9 +22,11 @@ static void PrintUsage() {
 	::printf("%s, %s, ver = %s, git = %s, date = %s\n",
 	         KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release", KYTY_TOOLCHAIN, KYTY_VERSION,
 	         KYTY_GIT_VERSION, __DATE__);
-	::printf("kyty_emulator --game <dir|elf|zar|ffpfsc> [options]\n\n");
+	::printf("kyty_emulator --game <dir|elf|zar|ffpfsc|pkg|fpkg> [options]\n\n");
 	::printf("Options:\n");
-	::printf("  --game <dir|elf|zar|ffpfsc>          Game directory, ELF, ZArchive, or FFPFSC image.\n");
+	::printf("  --game <dir|elf|zar|ffpfsc|pkg|fpkg>\n");
+	::printf("                                       Game directory, ELF, ZArchive, FFPFSC image,\n");
+	::printf("                                       or decrypted PS5 package.\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
 	::printf(
@@ -278,11 +281,19 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				options.app0_dir = path;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::IsSupportedArchive(path) && Common::File::IsFileExisting(path)) {
-				const auto root = Common::MakeArchivePath(path);
-				if (!Common::File::IsFileExisting(root / "eboot.bin")) {
-					::printf("Archive does not contain eboot.bin: %s\n", value.c_str());
+				std::string archive_error;
+				const auto  reader = Common::OpenArchive(path, &archive_error);
+				const auto  eboot  = reader ? reader->Find("eboot.bin") : std::nullopt;
+				if (!eboot || !eboot->is_file) {
+					if (!archive_error.empty()) {
+						::printf("Cannot open archive %s: %s\n", value.c_str(),
+						         archive_error.c_str());
+					} else {
+						::printf("Archive does not contain eboot.bin: %s\n", value.c_str());
+					}
 					return false;
 				}
+				const auto root = Common::MakeArchivePath(path);
 				options.app0_dir = root;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::File::IsFileExisting(path)) {

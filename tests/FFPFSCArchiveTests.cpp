@@ -191,7 +191,7 @@ std::vector<uint8_t> MakePfsImage(const std::vector<uint8_t>& eboot) {
 	return pfs;
 }
 
-std::vector<uint8_t> MakeFFPFSC(const std::vector<uint8_t>& exfat, bool compress) {
+std::vector<uint8_t> MakePfsc(const std::vector<uint8_t>& exfat, bool compress) {
 	const auto block_count = (exfat.size() + kBlockSize - 1) / kBlockSize;
 	std::vector<uint8_t> pfsc(kBlockSize, 0);
 	std::vector<uint64_t> offsets(block_count + 1);
@@ -228,7 +228,11 @@ std::vector<uint8_t> MakeFFPFSC(const std::vector<uint8_t>& exfat, bool compress
 	Store64(pfsc.data() + 0x18, 0x400);
 	Store64(pfsc.data() + 0x20, kBlockSize);
 	Store64(pfsc.data() + 0x28, logical_length);
+	return pfsc;
+}
 
+std::vector<uint8_t> MakeFFPFSC(const std::vector<uint8_t>& exfat, bool compress) {
+	const auto pfsc = MakePfsc(exfat, compress);
 	const auto payload_blocks = static_cast<uint32_t>((pfsc.size() + kBlockSize - 1) / kBlockSize);
 	const auto pfs_blocks = 6 + payload_blocks;
 	std::vector<uint8_t> pfs(static_cast<size_t>(pfs_blocks) * kBlockSize, 0);
@@ -259,6 +263,76 @@ std::vector<uint8_t> MakeFFPFSC(const std::vector<uint8_t>& exfat, bool compress
 
 	std::copy(pfsc.begin(), pfsc.end(), pfs.begin() + 6 * kBlockSize);
 	return pfs;
+}
+
+std::vector<uint8_t> MakePackage(const std::vector<uint8_t>& exfat, bool compress) {
+	const auto pfsc = MakePfsc(exfat, compress);
+	const auto payload_blocks =
+	    static_cast<uint32_t>((pfsc.size() + kBlockSize - 1) / kBlockSize);
+	constexpr uint32_t pfs_offset        = 0x10000;
+	constexpr uint32_t payload_block     = 1;
+	const uint32_t     naps_block        = payload_block + payload_blocks;
+	const uint32_t     superblock_block  = naps_block + 1;
+	const uint32_t     inode_table_block = superblock_block + 1;
+	const uint32_t     root_block        = inode_table_block + 1;
+	const uint32_t     block_count       = root_block + 1;
+	const uint64_t     pfs_size          = static_cast<uint64_t>(block_count) * kBlockSize;
+	std::vector<uint8_t> image(static_cast<size_t>(pfs_offset + pfs_size + kBlockSize), 0);
+
+	auto* fih = image.data();
+	Store32(fih, 0x4849467Fu);
+	Store32(fih + 4, 1);
+	Store32(fih + 8, 0x00030001);
+	Store64(fih + 0x10, pfs_offset);
+	Store64(fih + 0x18, pfs_size);
+	Store64(fih + 0x20, pfs_offset + static_cast<uint64_t>(superblock_block) * kBlockSize);
+	Store64(fih + 0x28, kBlockSize);
+	Store64(fih + 0x58, pfs_offset + pfs_size);
+	Store64(fih + 0x60, kBlockSize);
+	Store64(fih + 0xA0, pfsc.size());
+	Store64(fih + 0xA8, 0x100);
+
+	auto* pfs        = image.data() + pfs_offset;
+	auto* superblock = pfs + static_cast<size_t>(superblock_block) * kBlockSize;
+	Store64(superblock, 2);
+	Store64(superblock + 8, 20130315);
+	Store16(superblock + 0x1C, 0x000D);
+	Store32(superblock + 0x20, kBlockSize);
+	Store64(superblock + 0x28, 1);
+	Store64(superblock + 0x30, 5);
+	Store64(superblock + 0x38, block_count);
+	Store64(superblock + 0x40, 1);
+
+	auto* inodes = pfs + static_cast<size_t>(inode_table_block) * kBlockSize;
+	const auto write_signed = [&](uint32_t id, uint16_t mode, uint32_t flags, uint64_t size,
+	                              uint64_t logical_size, uint32_t blocks,
+	                              uint64_t first_block) {
+		auto* inode = inodes + static_cast<size_t>(id) * 0x2C8;
+		Store16(inode, mode);
+		Store16(inode + 2, 1);
+		Store32(inode + 4, flags);
+		Store64(inode + 8, size);
+		Store64(inode + 0x10, logical_size);
+		Store32(inode + 0x60, blocks);
+		const auto pointer_offset = 0x84u + ((flags & 1u) != 0 ? 0x24u : 0u);
+		Store64(inode + pointer_offset, first_block);
+	};
+	write_signed(2, 0x416D, 0x0C, kBlockSize, kBlockSize, 1, root_block);
+	write_signed(3, 0x816D, 0x0D, pfsc.size(), exfat.size(), payload_blocks, payload_block);
+	write_signed(4, 0x816D, 0x0D, 0x100, 0x100, 1, naps_block);
+
+	std::vector<uint8_t> root;
+	AddDirent(root, 2, 4, ".");
+	AddDirent(root, 2, 5, "..");
+	AddDirent(root, 3, 2, "pfs_image.dat");
+	AddDirent(root, 4, 2, "naps_pkg_layout.dat");
+	std::copy(root.begin(), root.end(), pfs + static_cast<size_t>(root_block) * kBlockSize);
+
+	std::copy(pfsc.begin(), pfsc.end(), pfs + static_cast<size_t>(payload_block) * kBlockSize);
+	for (size_t i = 0; i < 0x100; ++i) {
+		pfs[static_cast<size_t>(naps_block) * kBlockSize + i] = static_cast<uint8_t>(i);
+	}
+	return image;
 }
 
 void WriteFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
@@ -337,6 +411,81 @@ void CheckNestedPfsImage(const std::filesystem::path& path) {
 	      "read eboot.bin from the PFSC-compressed PFS image");
 }
 
+void CheckPfsPackage(const std::filesystem::path& path) {
+	std::vector<uint8_t> eboot(1300);
+	for (size_t i = 0; i < eboot.size(); ++i) {
+		eboot[i] = static_cast<uint8_t>((i * 17 + i / 7) % 251);
+	}
+	WriteFile(path, MakePfsImage(eboot));
+
+	const auto root = Common::MakeArchivePath(path);
+	Check(Common::File::IsFileExisting(root / "eboot.bin"), "find eboot.bin in a raw PFS package");
+	Common::File file(root / "eboot.bin", Common::File::Mode::Read);
+	const auto actual = file.ReadWholeBuffer();
+	Check(actual.size() == eboot.size() &&
+	          std::memcmp(actual.data(), eboot.data(), eboot.size()) == 0,
+	      "read eboot.bin from a raw PFS package");
+}
+
+void CheckPackage(const std::filesystem::path& path) {
+	std::vector<uint8_t> eboot(1300);
+	for (size_t i = 0; i < eboot.size(); ++i) {
+		eboot[i] = static_cast<uint8_t>((i * 41 + i / 9) % 251);
+	}
+	const std::string param = R"({"titleId":"TEST00002"})";
+	std::vector<uint8_t> large(4096);
+	for (size_t i = 0; i < large.size(); ++i) {
+		large[i] = static_cast<uint8_t>((i * 23 + i / 5) % 253);
+	}
+	const auto image = MakePackage(MakeExfatImage(eboot, param, large), true);
+	WriteFile(path, image);
+
+	Check(Common::IsSupportedArchive(path), "recognize PKG by extension");
+	const auto root = Common::MakeArchivePath(path);
+	Check(Common::File::IsFileExisting(root / "eboot.bin"), "find eboot.bin in PKG");
+	const auto entries = Common::File::GetDirEntries(root);
+	Check(std::ranges::any_of(entries, [](const auto& entry) {
+		      return !entry.is_file && entry.name == "sce_sys";
+	      }),
+	      "enumerate PKG directory");
+
+	Common::File eboot_file(root / "eboot.bin", Common::File::Mode::Read);
+	const auto actual_eboot = eboot_file.ReadWholeBuffer();
+	Check(actual_eboot.size() == eboot.size() &&
+	          std::memcmp(actual_eboot.data(), eboot.data(), eboot.size()) == 0,
+	      "read eboot.bin from PKG");
+
+	Common::File metadata(root / "sce_sys" / "param.json", Common::File::Mode::Read);
+	const auto actual_param = metadata.ReadWholeBuffer();
+	Check(std::string(reinterpret_cast<const char*>(actual_param.data()), actual_param.size()) ==
+	          param,
+	      "read nested PKG metadata");
+
+	Common::File large_file(root / "large.bin", Common::File::Mode::Read);
+	const auto actual_large = large_file.ReadWholeBuffer();
+	Check(actual_large.size() == large.size() &&
+	          std::memcmp(actual_large.data(), large.data(), large.size()) == 0,
+	      "read a PKG file spanning PFSC block boundaries");
+}
+
+void CheckEncryptedPackage(const std::filesystem::path& path) {
+	std::vector<uint8_t> eboot(64, 0x11);
+	const auto exfat = MakeExfatImage(eboot, "{}", {});
+	const auto pfsc  = MakePfsc(exfat, true);
+	auto       image = MakePackage(exfat, true);
+	constexpr size_t pfs_offset     = 0x10000;
+	constexpr size_t payload_offset = pfs_offset + kBlockSize;
+	std::fill(image.begin() + payload_offset, image.begin() + payload_offset + pfsc.size(), 0xAA);
+	WriteFile(path, image);
+
+	std::string error;
+	Check(!Common::OpenArchive(path, &error),
+	      "reject an encrypted or unsupported package image");
+	Check(error.find("encrypted") != std::string::npos ||
+	          error.find("unsupported") != std::string::npos,
+	      "report a clear encrypted package error");
+}
+
 } // namespace
 
 int main() {
@@ -344,13 +493,17 @@ int main() {
 	CheckValidImage(temporary.Path() / "compressed.ffpfsc", true);
 	CheckValidImage(temporary.Path() / "raw.ffpfsc", false);
 	CheckNestedPfsImage(temporary.Path() / "nested_pfs.ffpfsc");
+	CheckPfsPackage(temporary.Path() / "raw.pkg");
+	CheckPackage(temporary.Path() / "game.pkg");
+	CheckEncryptedPackage(temporary.Path() / "encrypted.fpkg");
 	CheckCorruptPfsc(temporary.Path() / "corrupt.ffpfsc");
 
 	std::vector<uint8_t> invalid(0x10000, 0);
 	const auto invalid_path = temporary.Path() / "invalid.ffpfsc";
 	WriteFile(invalid_path, invalid);
 	Check(!Common::OpenArchive(invalid_path), "reject malformed PFS header");
-	Check(!Common::IsSupportedArchive("game.fpkg"), "do not classify FPKG as an archive");
+	Check(Common::IsSupportedArchive("game.pkg"), "classify PKG as an archive");
+	Check(Common::IsSupportedArchive("game.fpkg"), "classify FPKG as an archive");
 
 	std::puts("FFPFSC archive tests passed");
 	return 0;

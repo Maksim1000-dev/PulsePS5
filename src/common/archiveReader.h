@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,7 +29,8 @@ public:
 	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) = 0;
 };
 
-std::shared_ptr<ArchiveReader> OpenFFPFSCArchive(const std::filesystem::path& path);
+std::shared_ptr<ArchiveReader> OpenFFPFSCArchive(const std::filesystem::path& path,
+                                                 std::string* error = nullptr);
 
 } // namespace Common
 

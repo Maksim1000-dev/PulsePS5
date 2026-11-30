@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace Common {
@@ -29,7 +30,8 @@ private:
 	explicit ArchiveFile(std::unique_ptr<Private> p);
 	std::unique_ptr<Private> m_p;
 
-	friend std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
+	friend std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path,
+	                                                    std::string* error);
 };
 
 // Virtual paths use "archive.ext!/member" and retain native host-path encoding.
@@ -40,11 +42,13 @@ private:
 [[nodiscard]] std::optional<File::Info>   GetArchiveInfo(const std::filesystem::path& path);
 [[nodiscard]] std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& path);
 [[nodiscard]] std::filesystem::path       GetArchiveHostPath(const std::filesystem::path& path);
-[[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
+[[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path,
+                                                          std::string* error = nullptr);
 
 // Retain this handle while a mount or metadata scan is active to reuse the index and block cache.
 // Accepts either a host archive filename or a virtual path inside the archive.
-[[nodiscard]] std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path);
+[[nodiscard]] std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path,
+                                                         std::string* error = nullptr);
 
 // Packs a host directory into a new ZArchive outside it. progress gets 0 < done <= total and
 // returns false to cancel. A failed or cancelled pack removes the partial archive.

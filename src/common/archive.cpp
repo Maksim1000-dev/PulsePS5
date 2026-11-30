@@ -67,19 +67,25 @@ private:
 	std::unique_ptr<ZArchiveReader> m_reader;
 };
 
-std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
+std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path,
+                                            std::string* error) {
 	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
+	if (!reader && error != nullptr) {
+		*error = "cannot open ZArchive";
+	}
 	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
 }
 
 struct ArchiveFormat {
 	std::string_view extension;
-	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&);
+	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&, std::string*);
 };
 
 constexpr ArchiveFormat Formats[] = {
     {".zar", OpenZArchive},
     {".ffpfsc", OpenFFPFSCArchive},
+    {".pkg", OpenFFPFSCArchive},
+    {".fpkg", OpenFFPFSCArchive},
 };
 using NativeView                  = std::basic_string_view<std::filesystem::path::value_type>;
 
@@ -310,15 +316,25 @@ std::filesystem::path GetArchiveHostPath(const std::filesystem::path& path) {
 	                                  : std::filesystem::path(path.native().substr(0, marker));
 }
 
-std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
+std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path,
+                                           std::string* error) {
+	if (error != nullptr) {
+		error->clear();
+	}
 	const auto  archive = IsArchivePath(path) ? GetArchiveHostPath(path) : path;
 	const auto* format  = FindFormat(archive.native());
 	if (format == nullptr) {
+		if (error != nullptr) {
+			*error = "unsupported archive format";
+		}
 		return {};
 	}
-	std::error_code error;
-	auto            key = std::filesystem::absolute(archive, error);
-	if (error) {
+	std::error_code path_error;
+	auto            key = std::filesystem::absolute(archive, path_error);
+	if (path_error) {
+		if (error != nullptr) {
+			*error = "cannot resolve the archive path";
+		}
 		return {};
 	}
 	{
@@ -330,7 +346,7 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 		}
 	}
 	// Do not hold the cache mutex while opening an unrelated archive from disk.
-	auto reader = format->open(archive);
+	auto reader = format->open(archive, error);
 	if (reader == nullptr) {
 		return {};
 	}
@@ -366,12 +382,16 @@ std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& pa
 	return {};
 }
 
-std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path) {
+std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path,
+                                             std::string* error) {
 	auto parsed = ParsePath(path);
 	if (!parsed) {
+		if (error != nullptr) {
+			*error = "not an archive path";
+		}
 		return {};
 	}
-	auto       reader = OpenArchive(parsed->archive);
+	auto       reader = OpenArchive(parsed->archive, error);
 	const auto entry  = reader ? reader->Find(parsed->member) : std::nullopt;
 	if (!entry || !entry->is_file) {
 		return {};

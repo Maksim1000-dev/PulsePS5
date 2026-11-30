@@ -5,33 +5,46 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace Common {
 namespace {
 
-constexpr uint64_t kPfsMagic             = 20130315;
-constexpr uint64_t kMaxPfsInodes         = 4096;
-constexpr uint64_t kMaxPfscBlocks        = 8ull * 1024 * 1024;
-constexpr uint64_t kMaxExfatFatBytes     = 256ull * 1024 * 1024;
-constexpr uint64_t kMaxExfatDirectory    = 64ull * 1024 * 1024;
-constexpr uint64_t kMaxExfatEntries      = 1ull * 1024 * 1024;
-constexpr uint64_t kMaxExfatDepth        = 128;
-constexpr uint32_t kPfscBlockSize        = 0x10000;
-constexpr uint32_t kPfsInodeSize         = 0xA8;
-constexpr uint32_t kPfscOffsetTable      = 0x400;
-constexpr uint32_t kPfscInitialData      = 0x10000;
-constexpr uint32_t kExfatFatEndMinimum   = 0xFFFFFFF8;
-constexpr uint8_t  kExfatFile            = 0x85;
+constexpr uint64_t kPfsMagic              = 20130315;
+constexpr uint32_t kFihMagic              = 0x4849467Fu;
+constexpr uint64_t kMaxPfsInodes          = 262144;
+constexpr uint64_t kMaxPfscBlocks         = 8ull * 1024 * 1024;
+constexpr uint64_t kMaxExfatFatBytes      = 256ull * 1024 * 1024;
+constexpr uint64_t kMaxExfatDirectory     = 64ull * 1024 * 1024;
+constexpr uint64_t kMaxExfatEntries       = 1ull * 1024 * 1024;
+constexpr uint64_t kMaxExfatDepth         = 128;
+constexpr uint32_t kPfscBlockSize         = 0x10000;
+constexpr uint32_t kPfscOffsetTable       = 0x400;
+constexpr uint32_t kPfscInitialData       = 0x10000;
+constexpr uint32_t kExfatFatEndMinimum    = 0xFFFFFFF8;
+constexpr uint8_t  kExfatFile             = 0x85;
 constexpr uint8_t  kExfatStream           = 0xC0;
 constexpr uint8_t  kExfatFileName         = 0xC1;
-constexpr uint16_t kExfatDirectoryAttrib = 0x10;
+constexpr uint16_t kExfatDirectoryAttrib  = 0x10;
 constexpr uint8_t  kExfatNoFatChain       = 0x02;
+constexpr uint64_t kMaxPayloadScan        = 0x100000;
+constexpr uint64_t kMaxPfsTailScan        = 4ull * 1024 * 1024;
+constexpr uint32_t kUnsignedInodeSize     = 0xA8;
+constexpr uint32_t kSigned32InodeSize     = 0x2C8;
+constexpr uint32_t kSigned64InodeSize     = 0x310;
+constexpr uint32_t kSigned32Header        = 0x84;
+constexpr uint32_t kSigned32Extra         = 0x24;
+constexpr uint32_t kSigned32Pointer       = 0x24;
+constexpr uint32_t kSigned64Header        = 0x88;
+constexpr uint32_t kSigned64Extra         = 0x28;
+constexpr uint32_t kSigned64Pointer       = 0x28;
 
 uint16_t Load16(const uint8_t* data) {
 	return static_cast<uint16_t>(data[0] | (static_cast<uint16_t>(data[1]) << 8u));
@@ -93,26 +106,63 @@ bool Utf16ToUtf8(const std::vector<uint16_t>& input, std::string& output) {
 	return true;
 }
 
+struct InodeFormat {
+	uint32_t stride         = 0;
+	uint32_t header         = 0;
+	uint32_t extra          = 0;
+	uint32_t pointer_size   = 0;
+	bool     signed_inode   = false;
+	bool     wide_block     = false;
+};
+
+constexpr InodeFormat kUnsignedFormat {
+    kUnsignedInodeSize, 0x64, 0, 4, false, false};
+constexpr InodeFormat kSigned32Format {
+    kSigned32InodeSize, kSigned32Header, kSigned32Extra, kSigned32Pointer, true, false};
+constexpr InodeFormat kSigned64Format {
+    kSigned64InodeSize, kSigned64Header, kSigned64Extra, kSigned64Pointer, true, true};
+
 struct PfsInode {
-	uint16_t mode            = 0;
-	uint32_t flags           = 0;
-	uint64_t size            = 0;
-	uint64_t logical_size    = 0;
-	uint32_t block_count     = 0;
-	int32_t  first_block     = -1;
+	uint16_t mode         = 0;
+	uint32_t flags        = 0;
+	uint64_t size         = 0;
+	uint64_t logical_size = 0;
+	uint32_t block_count  = 0;
+	int64_t  first_block  = -1;
 };
 
 struct PfsDirent {
-	uint32_t inode = 0;
-	uint32_t type  = 0;
+	uint32_t    inode = 0;
+	uint32_t    type  = 0;
 	std::string name;
 };
 
-class FFPFSCReader final: public ArchiveReader {
+struct PfsLayout {
+	uint32_t                block_size      = 0;
+	uint64_t                block_count     = 0;
+	uint64_t                inode_count     = 0;
+	uint64_t                inode_blocks    = 0;
+	uint64_t                superblock      = 0;
+	const InodeFormat*      format          = nullptr;
+	std::vector<PfsInode>   inodes;
+	uint32_t                root_inode      = 0;
+	std::vector<PfsDirent>  root_entries;
+};
+
+using ReadFunction = std::function<bool(uint64_t, size_t, void*)>;
+
+class PfsArchiveReader final: public ArchiveReader {
 public:
-	static std::shared_ptr<ArchiveReader> Open(const std::filesystem::path& path) {
-		auto reader = std::shared_ptr<FFPFSCReader>(new FFPFSCReader(path));
-		return reader->Initialize() ? reader : nullptr;
+	static std::shared_ptr<ArchiveReader> Open(const std::filesystem::path& path,
+	                                           std::string* error) {
+		auto reader = std::shared_ptr<PfsArchiveReader>(new PfsArchiveReader(path));
+		if (!reader->Initialize()) {
+			if (error != nullptr) {
+				*error = reader->m_error;
+			}
+			return nullptr;
+		}
+		return reader;
 	}
 
 	std::optional<Entry> Find(std::string_view member) override {
@@ -179,27 +229,36 @@ public:
 
 private:
 	struct Node {
-		std::string name;
-		std::string path;
-		uint64_t    size      = 0;
-		uint64_t    image_offset = 0;
-		bool        is_file   = false;
-		bool        from_pfs  = false;
+		std::string           name;
+		std::string           path;
+		uint64_t              size         = 0;
+		uint64_t              image_offset = 0;
+		bool                  is_file      = false;
+		bool                  from_pfs     = false;
 		std::vector<uint64_t> children;
 		std::vector<uint32_t> clusters;
 	};
 
 	struct PfscCacheBlock {
-		uint64_t                 index = std::numeric_limits<uint64_t>::max();
-		uint64_t                 age   = 0;
+		uint64_t                            index = std::numeric_limits<uint64_t>::max();
+		uint64_t                            age   = 0;
 		std::array<uint8_t, kPfscBlockSize> data {};
 	};
 
-	explicit FFPFSCReader(const std::filesystem::path& path): m_file(path, File::Mode::Read) {}
+	explicit PfsArchiveReader(const std::filesystem::path& path)
+	    : m_file(path, File::Mode::Read) {
+		const auto extension = FoldAscii(path.extension().string());
+		m_allow_signed       = extension == ".pkg" || extension == ".fpkg";
+	}
+
+	bool Fail(std::string message) {
+		m_error = std::move(message);
+		return false;
+	}
 
 	bool ReadHost(uint64_t offset, size_t size, void* data) {
-		if (size > std::numeric_limits<uint32_t>::max() || !IsRangeValid(offset, size, m_file.Size()) ||
-		    !m_file.Seek(offset)) {
+		if (size > std::numeric_limits<uint32_t>::max() ||
+		    !IsRangeValid(offset, size, m_file.Size()) || !m_file.Seek(offset)) {
 			return false;
 		}
 		uint32_t bytes_read = 0;
@@ -211,12 +270,15 @@ private:
 		if (!IsRangeValid(offset, size, m_image_size)) {
 			return false;
 		}
-		auto* out = static_cast<uint8_t*>(output);
+		if (!m_pfsc) {
+			return ReadHost(m_payload_offset + offset, size, output);
+		}
+		auto*  out  = static_cast<uint8_t*>(output);
 		size_t done = 0;
 		while (done < size) {
-			const auto block_index = (offset + done) / kPfscBlockSize;
+			const auto block_index  = (offset + done) / kPfscBlockSize;
 			const auto block_offset = (offset + done) % kPfscBlockSize;
-			const auto step = static_cast<size_t>(
+			const auto step         = static_cast<size_t>(
 			    std::min<uint64_t>(size - done, kPfscBlockSize - block_offset));
 			const auto* block = GetPfscBlock(block_index);
 			if (block == nullptr) {
@@ -267,8 +329,8 @@ private:
 				return nullptr;
 			}
 			const int inflate_result = inflate(&stream, Z_FINISH);
-			const bool valid = inflate_result == Z_STREAM_END && stream.total_out == kPfscBlockSize &&
-			                   stream.avail_in == 0;
+			const bool valid = inflate_result == Z_STREAM_END &&
+			                   stream.total_out == kPfscBlockSize && stream.avail_in == 0;
 			inflateEnd(&stream);
 			if (!valid) {
 				return nullptr;
@@ -280,34 +342,116 @@ private:
 	}
 
 	bool Initialize() {
-		if (m_file.IsInvalid() || !ReadPfs() || !ReadPfsc() || !ReadImage()) {
+		if (m_file.IsInvalid()) {
+			return Fail("cannot open the archive file");
+		}
+		std::array<uint8_t, 4> magic {};
+		if (m_file.Size() < magic.size() || !ReadHost(0, magic.size(), magic.data())) {
+			return Fail("archive file is too small");
+		}
+		if (Load32(magic.data()) == kFihMagic) {
+			return ReadPackage();
+		}
+		if (Load32(magic.data()) == 0x43534650u) {
+			m_payload_offset = 0;
+			m_payload_size   = m_file.Size();
+			m_image_size     = m_payload_size;
+			if (!ReadPfsc()) {
+				return false;
+			}
+			return ReadImage();
+		}
+		return ReadFFPFSC();
+	}
+
+	bool ParseInodes(const ReadFunction& read, uint64_t inode_table, uint64_t image_limit,
+	                 const InodeFormat* format, PfsLayout& layout) {
+		const auto stride = format->stride;
+		if (stride == 0 || stride > layout.block_size) {
 			return false;
+		}
+		layout.inodes.resize(static_cast<size_t>(layout.inode_count));
+		constexpr uint64_t   kBatchInodes = 256;
+		std::vector<uint8_t> batch;
+		for (uint64_t base = 0; base < layout.inode_count; base += kBatchInodes) {
+			const auto count  = std::min<uint64_t>(kBatchInodes, layout.inode_count - base);
+			const auto offset = inode_table + base * stride;
+			const auto bytes  = count * stride;
+			if (offset > image_limit || bytes > image_limit - offset) {
+				return false;
+			}
+			batch.resize(static_cast<size_t>(bytes));
+			if (!read(offset, batch.size(), batch.data())) {
+				return false;
+			}
+
+			for (uint64_t j = 0; j < count; ++j) {
+				const auto* record = batch.data() + j * stride;
+				PfsInode    inode;
+				inode.mode         = Load16(record);
+				inode.flags        = Load32(record + 4);
+				inode.size         = Load64(record + 8);
+				inode.logical_size = Load64(record + 0x10);
+				inode.block_count  = Load32(record + 0x60);
+				if (format->signed_inode) {
+					const auto pointer_offset =
+					    format->header + ((inode.flags & 1u) != 0 ? format->extra : 0u);
+					if (pointer_offset + (format->wide_block ? 8u : 4u) > stride) {
+						return false;
+					}
+					inode.first_block =
+					    format->wide_block
+					        ? static_cast<int64_t>(Load64(record + pointer_offset))
+					        : static_cast<int64_t>(Load32(record + pointer_offset));
+				} else {
+					if (0x64u + 4u > stride) {
+						return false;
+					}
+					inode.first_block = static_cast<int64_t>(Load32(record + 0x64));
+				}
+
+				const auto file_type = inode.mode & 0xF000u;
+				if (file_type == 0x4000u || file_type == 0x8000u) {
+					if (inode.size >
+					        static_cast<uint64_t>(inode.block_count) * layout.block_size ||
+					    (inode.size != 0 &&
+					     (inode.block_count == 0 || inode.first_block <= 0 ||
+					      static_cast<uint64_t>(inode.first_block) >= layout.block_count))) {
+						inode.mode         = 0;
+						inode.size         = 0;
+						inode.logical_size = 0;
+						inode.block_count  = 0;
+						inode.first_block  = -1;
+					}
+				}
+				layout.inodes[static_cast<size_t>(base + j)] = inode;
+			}
 		}
 		return true;
 	}
 
-	bool ReadPfsDirectory(const PfsInode& inode, uint32_t block_size,
-	                      std::vector<PfsDirent>& entries, bool from_image = false) {
+	bool ReadPfsDirectory(const PfsInode& inode, uint32_t block_size, const ReadFunction& read,
+	                      uint64_t inode_count, std::vector<PfsDirent>& entries) {
+		entries.clear();
+		if (inode.size == 0) {
+			return true;
+		}
 		if (inode.size > kMaxExfatDirectory || inode.first_block <= 0 ||
-		    inode.block_count == 0) {
+		    inode.block_count == 0 ||
+		    inode.size > static_cast<uint64_t>(inode.block_count) * block_size ||
+		    inode.size > std::numeric_limits<size_t>::max()) {
 			return false;
 		}
 		std::vector<uint8_t> bytes(static_cast<size_t>(inode.size));
-		const auto offset = static_cast<uint64_t>(inode.first_block) * block_size;
-		const auto inode_count = from_image ? m_inner_inodes.size() : m_inodes.size();
-		const bool read_ok =
-		    from_image ? IsRangeValid(offset, inode.size, m_image_size) &&
-		                     ReadLogical(offset, bytes.size(), bytes.data())
-		               : IsRangeValid(offset, inode.size, m_file.Size()) &&
-		                     ReadHost(offset, bytes.size(), bytes.data());
-		if (!read_ok) {
+		if (!read(static_cast<uint64_t>(inode.first_block) * block_size, bytes.size(),
+		          bytes.data())) {
 			return false;
 		}
 
 		for (size_t at = 0; at + 16 <= bytes.size();) {
-			const auto inode_id = Load32(bytes.data() + at);
-			const auto type      = Load32(bytes.data() + at + 4);
-			const auto name_size = Load32(bytes.data() + at + 8);
+			const auto inode_id   = Load32(bytes.data() + at);
+			const auto type       = Load32(bytes.data() + at + 4);
+			const auto name_size  = Load32(bytes.data() + at + 8);
 			const auto entry_size = Load32(bytes.data() + at + 12);
 			if (inode_id == 0 && type == 0 && name_size == 0 && entry_size == 0) {
 				break;
@@ -326,249 +470,113 @@ private:
 		return true;
 	}
 
-	bool ReadPfs() {
+	bool ParsePfsImage(const ReadFunction& read, uint64_t superblock_offset, uint64_t image_limit,
+	                   bool allow_signed, PfsLayout& result, std::string& error) {
 		std::array<uint8_t, 0x100> header {};
-		if (m_file.Size() < header.size() || !ReadHost(0, header.size(), header.data()) ||
-		    Load64(header.data()) != 2 || Load64(header.data() + 8) != kPfsMagic) {
+		if (!read(superblock_offset, header.size(), header.data())) {
+			error = "cannot read the PFS superblock";
 			return false;
 		}
-		const auto mode = Load16(header.data() + 0x1C);
-		if ((mode & ~0x8u) != 0) {
+		if (Load64(header.data()) != 2 || Load64(header.data() + 8) != kPfsMagic) {
+			error = "invalid PFS superblock";
 			return false;
 		}
-		m_pfs_block_size = Load32(header.data() + 0x20);
-		const auto inode_count = Load64(header.data() + 0x30);
-		const auto block_count = Load64(header.data() + 0x38);
-		const auto inode_blocks = Load64(header.data() + 0x40);
-		if (m_pfs_block_size < 0x1000 || m_pfs_block_size > 0x100000 ||
-		    (m_pfs_block_size & (m_pfs_block_size - 1)) != 0 || inode_count != 4 ||
-		    inode_blocks == 0 || inode_count > kMaxPfsInodes ||
-		    inode_blocks > std::numeric_limits<uint64_t>::max() / m_pfs_block_size ||
-		    block_count > std::numeric_limits<uint64_t>::max() / m_pfs_block_size ||
-		    block_count * m_pfs_block_size > m_file.Size() ||
-		    inode_blocks >= block_count ||
-		    inode_count > inode_blocks * (m_pfs_block_size / kPfsInodeSize)) {
-			return false;
-		}
-
-		std::vector<uint8_t> inode_data(static_cast<size_t>(inode_count) * kPfsInodeSize);
-		if (!ReadHost(m_pfs_block_size, inode_data.size(), inode_data.data())) {
-			return false;
-		}
-		m_inodes.resize(static_cast<size_t>(inode_count));
-		for (size_t i = 0; i < m_inodes.size(); ++i) {
-			const auto* record = inode_data.data() + i * kPfsInodeSize;
-			auto& inode = m_inodes[i];
-			inode.mode         = Load16(record);
-			inode.flags        = Load32(record + 4);
-			inode.size         = Load64(record + 8);
-			inode.logical_size = Load64(record + 0x10);
-			inode.block_count  = Load32(record + 0x60);
-			inode.first_block  = static_cast<int32_t>(Load32(record + 0x64));
-			if (inode.first_block <= 0 || inode.block_count == 0 ||
-			    static_cast<uint64_t>(inode.first_block) >= block_count ||
-			    static_cast<uint64_t>(inode.first_block) < 1 + inode_blocks ||
-			    inode.block_count > block_count - static_cast<uint64_t>(inode.first_block) ||
-			    inode.size > static_cast<uint64_t>(inode.block_count) * m_pfs_block_size) {
-				return false;
-			}
-		}
-
-		if ((m_inodes[0].mode & 0xF000u) != 0x4000u ||
-		    (m_inodes[2].mode & 0xF000u) != 0x4000u ||
-		    (m_inodes[3].mode & 0xF000u) != 0x8000u ||
-		    (m_inodes[3].flags & 0x1u) == 0 || m_inodes[3].logical_size == 0) {
-			return false;
-		}
-
-		std::vector<PfsDirent> super_root;
-		if (!ReadPfsDirectory(m_inodes[0], m_pfs_block_size, super_root)) {
-			return false;
-		}
-		bool has_path_table = false;
-		bool has_user_root  = false;
-		for (const auto& entry: super_root) {
-			has_path_table |= entry.inode == 1 && entry.type == 2 && entry.name == "flat_path_table";
-			has_user_root |= entry.inode == 2 && entry.type == 3 && entry.name == "uroot";
-		}
-		if (!has_path_table || !has_user_root) {
-			return false;
-		}
-
-		std::vector<PfsDirent> user_root;
-		if (!ReadPfsDirectory(m_inodes[2], m_pfs_block_size, user_root)) {
-			return false;
-		}
-		size_t payload_entries = 0;
-		for (const auto& entry: user_root) {
-			if (entry.inode == 2 && entry.type == 4 && entry.name == ".") {
-				continue;
-			}
-			if ((entry.inode == 0 || entry.inode == 2) && entry.type == 5 &&
-			    entry.name == "..") {
-				continue;
-			}
-			if (entry.inode != 3 || entry.type != 2 || entry.name.empty()) {
-				return false;
-			}
-			++payload_entries;
-		}
-		if (payload_entries != 1) {
-			return false;
-		}
-
-		m_payload_offset = static_cast<uint64_t>(m_inodes[3].first_block) * m_pfs_block_size;
-		m_payload_size   = m_inodes[3].size;
-		m_image_size     = m_inodes[3].logical_size;
-		return IsRangeValid(m_payload_offset, m_payload_size, m_file.Size());
-	}
-
-	bool ReadPfsc() {
-		std::array<uint8_t, 0x30> header {};
-		if (m_payload_size < header.size() || !ReadHost(m_payload_offset, header.size(), header.data()) ||
-		    Load32(header.data()) != 0x43534650u || Load32(header.data() + 4) != 0 ||
-		    Load32(header.data() + 8) != 6 || Load32(header.data() + 0x0C) != kPfscBlockSize ||
-		    Load64(header.data() + 0x10) != kPfscBlockSize) {
-			return false;
-		}
-		const auto table_offset = Load64(header.data() + 0x18);
-		const auto data_offset  = Load64(header.data() + 0x20);
-		const auto logical_size = Load64(header.data() + 0x28);
-		if (table_offset != kPfscOffsetTable || table_offset > data_offset ||
-		    data_offset < kPfscInitialData || data_offset % kPfscBlockSize != 0 ||
-		    logical_size == 0 || logical_size % kPfscBlockSize != 0 ||
-		    m_image_size > logical_size || logical_size - m_image_size >= kPfscBlockSize) {
-			return false;
-		}
-		const auto block_count = logical_size / kPfscBlockSize;
-		if (block_count == 0 || block_count > kMaxPfscBlocks ||
-		    block_count + 1 > std::numeric_limits<uint64_t>::max() / 8) {
-			return false;
-		}
-		const auto table_size = (block_count + 1) * 8;
-		if (!IsRangeValid(table_offset, table_size, data_offset) ||
-		    !IsRangeValid(data_offset, 0, m_payload_size)) {
-			return false;
-		}
-
-		std::vector<uint8_t> table(static_cast<size_t>(table_size));
-		if (!ReadHost(m_payload_offset + table_offset, table.size(), table.data())) {
-			return false;
-		}
-		m_block_offsets.resize(static_cast<size_t>(block_count) + 1);
-		for (size_t i = 0; i < m_block_offsets.size(); ++i) {
-			const auto block_offset = Load64(table.data() + i * 8);
-			if (block_offset < data_offset || block_offset > m_payload_size ||
-			    (i != 0 && block_offset <= m_block_offsets[i - 1]) ||
-			    (i != 0 && block_offset - m_block_offsets[i - 1] > kPfscBlockSize)) {
-				return false;
-			}
-			m_block_offsets[i] = block_offset;
-		}
-		return m_block_offsets.front() == data_offset &&
-		       m_block_offsets.back() <= m_payload_size;
-	}
-
-	bool ReadImage() {
-		std::array<uint8_t, 0x10> header {};
-		if (!ReadLogical(0, header.size(), header.data())) {
-			return false;
-		}
-		if (Load64(header.data()) == 2 && Load64(header.data() + 8) == kPfsMagic) {
-			return ReadInnerPfs();
-		}
-		return ReadExfat();
-	}
-
-	bool ReadInnerPfs() {
-		std::array<uint8_t, 0x100> header {};
-		if (!ReadLogical(0, header.size(), header.data()) ||
-		    Load64(header.data()) != 2 || Load64(header.data() + 8) != kPfsMagic) {
-			return false;
-		}
-		const auto mode = Load16(header.data() + 0x1C);
-		if ((mode & ~0x8u) != 0) {
-			return false;
-		}
-		m_inner_pfs_block_size = Load32(header.data() + 0x20);
+		const auto block_size   = Load32(header.data() + 0x20);
 		const auto inode_count  = Load64(header.data() + 0x30);
 		const auto block_count  = Load64(header.data() + 0x38);
 		const auto inode_blocks = Load64(header.data() + 0x40);
-		if (m_inner_pfs_block_size < 0x1000 || m_inner_pfs_block_size > 0x100000 ||
-		    (m_inner_pfs_block_size & (m_inner_pfs_block_size - 1)) != 0 ||
-		    inode_count == 0 || inode_count > kMaxPfsInodes || inode_blocks == 0 ||
-		    block_count > std::numeric_limits<uint64_t>::max() / m_inner_pfs_block_size ||
-		    block_count * m_inner_pfs_block_size > m_image_size || inode_blocks >= block_count ||
-		    inode_count > inode_blocks * (m_inner_pfs_block_size / kPfsInodeSize)) {
+		const auto mode         = Load16(header.data() + 0x1C);
+		if (block_size < 0x1000 || block_size > 0x100000 ||
+		    (block_size & (block_size - 1)) != 0 || inode_count == 0 ||
+		    inode_count > kMaxPfsInodes || inode_blocks == 0 ||
+		    block_count < inode_blocks + 1 || superblock_offset > image_limit ||
+		    block_size > image_limit - superblock_offset ||
+		    block_count > image_limit / block_size) {
+			error = "invalid PFS geometry";
 			return false;
 		}
+		const auto inode_table = superblock_offset + block_size;
 
-		std::vector<uint8_t> inode_data(static_cast<size_t>(inode_count) * kPfsInodeSize);
-		if (!ReadLogical(m_inner_pfs_block_size, inode_data.size(), inode_data.data())) {
-			return false;
+		std::vector<const InodeFormat*> candidates;
+		if (!allow_signed) {
+			candidates.push_back(&kUnsignedFormat);
+		} else if ((mode & 0x4u) != 0) {
+			candidates = {&kSigned32Format, &kSigned64Format, &kUnsignedFormat};
+		} else {
+			candidates = {&kUnsignedFormat, &kSigned32Format, &kSigned64Format};
 		}
-		m_inner_inodes.resize(static_cast<size_t>(inode_count));
-		for (size_t i = 0; i < m_inner_inodes.size(); ++i) {
-			const auto* record = inode_data.data() + i * kPfsInodeSize;
-			auto&       inode  = m_inner_inodes[i];
-			inode.mode         = Load16(record);
-			inode.flags        = Load32(record + 4);
-			inode.size         = Load64(record + 8);
-			inode.logical_size = Load64(record + 0x10);
-			inode.block_count  = Load32(record + 0x60);
-			inode.first_block  = static_cast<int32_t>(Load32(record + 0x64));
 
-			const auto file_type = inode.mode & 0xF000u;
-			if ((file_type != 0x4000u && file_type != 0x8000u) ||
-			    inode.size > static_cast<uint64_t>(inode.block_count) *
-			                     m_inner_pfs_block_size ||
-			    (inode.size != 0 &&
-			     (inode.first_block <= 0 || inode.block_count == 0 ||
-			      static_cast<uint64_t>(inode.first_block) < 1 + inode_blocks ||
-			      static_cast<uint64_t>(inode.first_block) >= block_count ||
-			      inode.block_count > block_count - static_cast<uint64_t>(inode.first_block)))) {
-				return false;
+		PfsLayout best;
+		int       best_rank = 0;
+		for (const auto* format: candidates) {
+			PfsLayout layout;
+			layout.block_size   = block_size;
+			layout.block_count  = block_count;
+			layout.inode_count  = inode_count;
+			layout.inode_blocks = inode_blocks;
+			layout.superblock   = superblock_offset;
+			layout.format       = format;
+			if (!ParseInodes(read, inode_table, image_limit, format, layout)) {
+				continue;
 			}
-		}
 
-		std::vector<PfsDirent> super_root;
-		if (!ReadPfsDirectory(m_inner_inodes[0], m_inner_pfs_block_size, super_root, true)) {
-			return false;
-		}
-		bool     has_path_table = false;
-		uint32_t user_root      = 0;
-		for (const auto& entry: super_root) {
-			has_path_table |= entry.inode == 1 && entry.type == 2 &&
-			                  entry.name == "flat_path_table";
-			if (entry.type == 3 && entry.name == "uroot") {
-				if (user_root != 0 || entry.inode >= m_inner_inodes.size()) {
-					return false;
+			int rank = 0;
+			for (size_t i = 0; i < layout.inodes.size(); ++i) {
+				const auto& inode = layout.inodes[i];
+				if ((inode.mode & 0xF000u) != 0x4000u || inode.size == 0 ||
+				    inode.size > kMaxExfatDirectory || inode.first_block <= 0 ||
+				    inode.block_count == 0) {
+					continue;
 				}
-				user_root = entry.inode;
+				std::vector<PfsDirent> entries;
+				if (!ReadPfsDirectory(inode, block_size, read, layout.inodes.size(), entries)) {
+					continue;
+				}
+				int candidate_rank = 0;
+				for (const auto& entry: entries) {
+					const auto name = FoldAscii(entry.name);
+					if (entry.type == 2 && name == "pfs_image.dat") {
+						candidate_rank = std::max(candidate_rank, 3);
+					} else if (entry.type == 3 && name == "uroot") {
+						candidate_rank = std::max(candidate_rank, 2);
+					} else if ((entry.type == 2 && name == "eboot.bin") ||
+					           (entry.type == 3 && name == "sce_sys")) {
+						candidate_rank = std::max(candidate_rank, 1);
+					}
+				}
+				if (candidate_rank > rank) {
+					rank                 = candidate_rank;
+					layout.root_inode    = static_cast<uint32_t>(i);
+					layout.root_entries  = std::move(entries);
+				}
+			}
+			if (rank > best_rank) {
+				best_rank = rank;
+				best      = std::move(layout);
+				if (best_rank >= 3) {
+					break;
+				}
 			}
 		}
-		if (!has_path_table || user_root == 0 ||
-		    (m_inner_inodes[user_root].mode & 0xF000u) != 0x4000u) {
+
+		if (best_rank == 0) {
+			error = "the PFS image has no recognizable root directory";
 			return false;
 		}
-
-		m_nodes.clear();
-		m_paths.clear();
-		m_nodes.emplace_back();
-		m_paths.emplace(std::string {}, 0);
-		std::unordered_set<uint32_t> visiting;
-		return ParseInnerPfsDirectory(user_root, 0, 0, visiting);
+		result = std::move(best);
+		return true;
 	}
 
-	bool ParseInnerPfsDirectory(uint32_t inode_id, uint64_t parent_id, uint64_t depth,
-	                            std::unordered_set<uint32_t>& visiting) {
-		if (depth > kMaxExfatDepth || inode_id >= m_inner_inodes.size() ||
-		    m_nodes.size() > kMaxExfatEntries || !visiting.insert(inode_id).second) {
+	bool ParsePfsTree(const PfsLayout& layout, const ReadFunction& read, uint32_t root_inode,
+	                  uint64_t parent_id, uint64_t depth,
+	                  std::unordered_set<uint32_t>& visiting) {
+		if (depth > kMaxExfatDepth || root_inode >= layout.inodes.size() ||
+		    m_nodes.size() > kMaxExfatEntries || !visiting.insert(root_inode).second) {
 			return false;
 		}
-		const auto& inode = m_inner_inodes[inode_id];
 		std::vector<PfsDirent> entries;
-		if (!ReadPfsDirectory(inode, m_inner_pfs_block_size, entries, true)) {
+		if (!ReadPfsDirectory(layout.inodes[root_inode], layout.block_size, read,
+		                      layout.inodes.size(), entries)) {
 			return false;
 		}
 
@@ -576,12 +584,22 @@ private:
 			if (entry.name == "." || entry.name == "..") {
 				continue;
 			}
+			const auto folded_name = FoldAscii(entry.name);
+			if (folded_name == "flat_path_table" || folded_name == "naps_pkg_layout.dat") {
+				continue;
+			}
+			if (folded_name == "uroot" && entry.type == 3) {
+				if (!ParsePfsTree(layout, read, entry.inode, parent_id, depth, visiting)) {
+					return false;
+				}
+				continue;
+			}
 			if (entry.name.empty() || entry.name.find_first_of("/\\") != std::string::npos ||
-			    entry.inode >= m_inner_inodes.size() ||
+			    entry.inode >= layout.inodes.size() ||
 			    (entry.type != 2 && entry.type != 3)) {
 				return false;
 			}
-			const auto& child_inode = m_inner_inodes[entry.inode];
+			const auto& child_inode = layout.inodes[entry.inode];
 			const auto  file_type   = child_inode.mode & 0xF000u;
 			const bool  is_directory = entry.type == 3;
 			if ((is_directory && file_type != 0x4000u) ||
@@ -597,25 +615,431 @@ private:
 			}
 
 			Node child;
-			child.name          = entry.name;
-			child.path          = path;
-			child.size          = is_directory ? 0 : child_inode.size;
-			child.image_offset  = static_cast<uint64_t>(child_inode.first_block) *
-			                     m_inner_pfs_block_size;
-			child.is_file       = !is_directory;
-			child.from_pfs      = true;
+			child.name         = entry.name;
+			child.path         = path;
+			child.size         = is_directory ? 0 : child_inode.size;
+			child.image_offset =
+			    static_cast<uint64_t>(child_inode.first_block) * layout.block_size;
+			child.is_file      = !is_directory;
+			child.from_pfs     = true;
 			const auto child_id = static_cast<uint64_t>(m_nodes.size());
 			m_nodes.push_back(std::move(child));
 			m_paths.emplace(key, child_id);
 			m_nodes[parent_id].children.push_back(child_id);
 
 			if (is_directory &&
-			    (child_inode.size == 0 ||
-			     !ParseInnerPfsDirectory(entry.inode, child_id, depth + 1, visiting))) {
+			    !ParsePfsTree(layout, read, entry.inode, child_id, depth + 1, visiting)) {
 				return false;
 			}
 		}
-		visiting.erase(inode_id);
+		visiting.erase(root_inode);
+		return true;
+	}
+
+	bool SetPayloadFromInode(const PfsLayout& layout, uint32_t inode_id, uint64_t pfs_base) {
+		if (inode_id >= layout.inodes.size()) {
+			return Fail("invalid package payload inode");
+		}
+		const auto& inode = layout.inodes[inode_id];
+		if (inode.size == 0 || inode.first_block <= 0 || inode.block_count == 0) {
+			return Fail("package payload is empty");
+		}
+		m_payload_offset = pfs_base +
+		                   static_cast<uint64_t>(inode.first_block) * layout.block_size;
+		m_payload_size = inode.size;
+		m_image_size   = inode.logical_size != 0 ? inode.logical_size : inode.size;
+		if (!IsRangeValid(m_payload_offset, m_payload_size, m_file.Size())) {
+			return Fail("package payload is outside the file");
+		}
+		return true;
+	}
+
+	bool ReadPackage() {
+		std::array<uint8_t, 0x100> header {};
+		if (!ReadHost(0, header.size(), header.data()) || Load32(header.data()) != kFihMagic) {
+			return Fail("invalid package header");
+		}
+		const auto pfs_base       = Load64(header.data() + 0x10);
+		const auto pfs_size       = Load64(header.data() + 0x18);
+		const auto superblock_abs = Load64(header.data() + 0x20);
+		const auto superblock_size = Load64(header.data() + 0x28);
+		if (pfs_size < 0x10000 || !IsRangeValid(pfs_base, pfs_size, m_file.Size())) {
+			return Fail("package PFS image is outside the file");
+		}
+
+		std::array<uint64_t, 2> superblocks {};
+		size_t                  superblock_count = 0;
+		if (superblock_abs >= pfs_base && superblock_abs - pfs_base <= pfs_size &&
+		    superblock_size <= pfs_size - (superblock_abs - pfs_base)) {
+			superblocks[superblock_count++] = superblock_abs - pfs_base;
+		}
+		if (superblock_abs <= pfs_size && superblock_size <= pfs_size - superblock_abs) {
+			superblocks[superblock_count++] = superblock_abs;
+		}
+		if (superblock_count == 0) {
+			return Fail("package PFS superblock is outside the image");
+		}
+
+		const auto read = [this, pfs_base](uint64_t offset, size_t size, void* data) {
+			return ReadHost(pfs_base + offset, size, data);
+		};
+		PfsLayout  layout;
+		std::string parse_error;
+		bool       parsed = false;
+		for (size_t i = 0; i < superblock_count && !parsed; ++i) {
+			parsed = ParsePfsImage(read, superblocks[i], pfs_size, true, layout, parse_error);
+		}
+		if (!parsed) {
+			return Fail(parse_error);
+		}
+
+		const PfsDirent* payload = nullptr;
+		for (const auto& entry: layout.root_entries) {
+			if (entry.type == 2 && FoldAscii(entry.name) == "pfs_image.dat") {
+				payload = &entry;
+				break;
+			}
+		}
+		if (payload != nullptr) {
+			if (!SetPayloadFromInode(layout, payload->inode, pfs_base)) {
+				return false;
+			}
+			return ReadPayload();
+		}
+
+		const PfsDirent* user_root = nullptr;
+		for (const auto& entry: layout.root_entries) {
+			if (entry.type == 3 && FoldAscii(entry.name) == "uroot") {
+				user_root = &entry;
+				break;
+			}
+		}
+		if (user_root != nullptr) {
+			std::vector<PfsDirent> entries;
+			if (!ReadPfsDirectory(layout.inodes[user_root->inode], layout.block_size, read,
+			                      layout.inodes.size(), entries)) {
+				return Fail("cannot read the package user root");
+			}
+			const PfsDirent* file         = nullptr;
+			const PfsDirent* payload_file = nullptr;
+			bool             single_file  = true;
+			bool             game_tree    = false;
+			for (const auto& entry: entries) {
+				if (entry.name == "." || entry.name == "..") {
+					continue;
+				}
+				const auto folded_name = FoldAscii(entry.name);
+				if ((entry.type == 2 && folded_name == "eboot.bin") ||
+				    (entry.type == 3 && folded_name == "sce_sys")) {
+					game_tree = true;
+				}
+				if (entry.type != 2) {
+					single_file = false;
+					continue;
+				}
+				if (folded_name == "pfs_image.dat") {
+					payload_file = &entry;
+				}
+				if (file != nullptr) {
+					single_file = false;
+				} else {
+					file = &entry;
+				}
+			}
+			if (!game_tree && payload_file != nullptr) {
+				if (!SetPayloadFromInode(layout, payload_file->inode, pfs_base)) {
+					return false;
+				}
+				return ReadPayload();
+			}
+			if (!game_tree && single_file && file != nullptr) {
+				if (!SetPayloadFromInode(layout, file->inode, pfs_base)) {
+					return false;
+				}
+				return ReadPayload();
+			}
+		}
+
+		m_payload_offset = pfs_base;
+		m_payload_size   = pfs_size;
+		m_image_size     = pfs_size;
+		m_pfsc           = false;
+		m_nodes.clear();
+		m_paths.clear();
+		m_nodes.emplace_back();
+		m_paths.emplace(std::string {}, 0);
+		std::unordered_set<uint32_t> visiting;
+		if (!ParsePfsTree(layout, read, layout.root_inode, 0, 0, visiting)) {
+			return Fail("cannot read the package root directory");
+		}
+		return true;
+	}
+
+	bool ReadFFPFSC() {
+		const auto read = [this](uint64_t offset, size_t size, void* data) {
+			return ReadHost(offset, size, data);
+		};
+		PfsLayout  layout;
+		std::string parse_error;
+		if (!ParsePfsImage(read, 0, m_file.Size(), m_allow_signed, layout, parse_error)) {
+			return Fail(parse_error);
+		}
+
+		const PfsDirent* user_root = nullptr;
+		for (const auto& entry: layout.root_entries) {
+			if (entry.type == 3 && FoldAscii(entry.name) == "uroot") {
+				user_root = &entry;
+				break;
+			}
+		}
+		if (user_root != nullptr) {
+			std::vector<PfsDirent> entries;
+			if (!ReadPfsDirectory(layout.inodes[user_root->inode], layout.block_size, read,
+			                      layout.inodes.size(), entries)) {
+				return Fail("cannot read the FFPFSC user root");
+			}
+			const PfsDirent* file         = nullptr;
+			const PfsDirent* payload_file = nullptr;
+			bool             single_file  = true;
+			bool             game_tree    = false;
+			for (const auto& entry: entries) {
+				if (entry.name == "." || entry.name == "..") {
+					continue;
+				}
+				const auto folded_name = FoldAscii(entry.name);
+				if ((entry.type == 2 && folded_name == "eboot.bin") ||
+				    (entry.type == 3 && folded_name == "sce_sys")) {
+					game_tree = true;
+				}
+				if (entry.type != 2) {
+					single_file = false;
+					continue;
+				}
+				if (folded_name == "pfs_image.dat") {
+					payload_file = &entry;
+				}
+				if (file != nullptr) {
+					single_file = false;
+				} else {
+					file = &entry;
+				}
+			}
+			if (!game_tree && payload_file != nullptr) {
+				if (!SetPayloadFromInode(layout, payload_file->inode, 0)) {
+					return false;
+				}
+				return ReadPayload();
+			}
+			if (!game_tree && single_file && file != nullptr) {
+				if (!SetPayloadFromInode(layout, file->inode, 0)) {
+					return false;
+				}
+				return ReadPayload();
+			}
+		}
+
+		const PfsDirent* payload = nullptr;
+		for (const auto& entry: layout.root_entries) {
+			if (entry.type == 2 && FoldAscii(entry.name) == "pfs_image.dat") {
+				payload = &entry;
+				break;
+			}
+		}
+		if (payload != nullptr) {
+			if (!SetPayloadFromInode(layout, payload->inode, 0)) {
+				return false;
+			}
+			return ReadPayload();
+		}
+
+		m_payload_offset = 0;
+		m_payload_size   = m_file.Size();
+		m_image_size     = m_file.Size();
+		m_pfsc           = false;
+		m_nodes.clear();
+		m_paths.clear();
+		m_nodes.emplace_back();
+		m_paths.emplace(std::string {}, 0);
+		std::unordered_set<uint32_t> visiting;
+		if (!ParsePfsTree(layout, read, layout.root_inode, 0, 0, visiting)) {
+			return Fail("cannot read the FFPFSC root directory");
+		}
+		return true;
+	}
+
+	bool ReadPayload() {
+		if (m_payload_size < 0x10 ||
+		    !IsRangeValid(m_payload_offset, m_payload_size, m_file.Size())) {
+			return Fail("package payload is outside the file");
+		}
+		std::array<uint8_t, 0x100> header {};
+		const auto probe = std::min<uint64_t>(m_payload_size, header.size());
+		if (!ReadHost(m_payload_offset, static_cast<size_t>(probe), header.data())) {
+			return Fail("cannot read the package payload");
+		}
+		if (probe >= 4 && Load32(header.data()) == 0x43534650u) {
+			if (!ReadPfsc()) {
+				return false;
+			}
+			return ReadImage();
+		}
+		if (probe >= 0x10 && Load64(header.data()) == 2 &&
+		    Load64(header.data() + 8) == kPfsMagic) {
+			return ReadInnerPfs();
+		}
+		if (probe >= 11 && std::memcmp(header.data() + 3, "EXFAT   ", 8) == 0) {
+			return ReadExfat();
+		}
+
+		const auto scan_size = std::min<uint64_t>(m_payload_size, kMaxPayloadScan);
+		std::vector<uint8_t> scan(static_cast<size_t>(scan_size));
+		if (!ReadHost(m_payload_offset, scan.size(), scan.data())) {
+			return Fail("cannot scan the package payload");
+		}
+		for (size_t i = 0; i + 0x10 <= scan.size(); ++i) {
+			if (Load32(scan.data() + i) == 0x43534650u) {
+				m_payload_offset += i;
+				m_payload_size -= i;
+				if (!ReadPfsc()) {
+					return false;
+				}
+				return ReadImage();
+			}
+			if (Load64(scan.data() + i) == 2 &&
+			    Load64(scan.data() + i + 8) == kPfsMagic) {
+				m_payload_offset += i;
+				m_payload_size -= i;
+				return ReadInnerPfs();
+			}
+			if (i + 11 <= scan.size() &&
+			    std::memcmp(scan.data() + i + 3, "EXFAT   ", 8) == 0) {
+				m_payload_offset += i;
+				m_payload_size -= i;
+				return ReadExfat();
+			}
+		}
+		if (ReadInnerPfs()) {
+			return true;
+		}
+		return Fail("the package image is encrypted or uses an unsupported layout");
+	}
+
+	bool ReadImage() {
+		std::array<uint8_t, 0x10> header {};
+		if (!ReadLogical(0, header.size(), header.data())) {
+			return Fail("cannot read the package image");
+		}
+		if (Load64(header.data()) == 2 && Load64(header.data() + 8) == kPfsMagic) {
+			return ReadInnerPfs();
+		}
+		if (std::memcmp(header.data() + 3, "EXFAT   ", 8) == 0) {
+			return ReadExfat();
+		}
+		return ReadInnerPfs();
+	}
+
+	bool ReadPfsc() {
+		std::array<uint8_t, 0x30> header {};
+		if (m_payload_size < header.size() ||
+		    !ReadHost(m_payload_offset, header.size(), header.data()) ||
+		    Load32(header.data()) != 0x43534650u || Load32(header.data() + 4) != 0 ||
+		    Load32(header.data() + 8) != 6 ||
+		    Load32(header.data() + 0x0C) != kPfscBlockSize ||
+		    Load64(header.data() + 0x10) != kPfscBlockSize) {
+			return Fail("invalid PFSC header");
+		}
+		const auto table_offset = Load64(header.data() + 0x18);
+		const auto data_offset  = Load64(header.data() + 0x20);
+		const auto logical_size = Load64(header.data() + 0x28);
+		if (table_offset < 0x30 || table_offset > data_offset ||
+		    data_offset < 0x1000 || data_offset > m_payload_size ||
+		    (data_offset & 0xFFFu) != 0 || logical_size == 0 ||
+		    logical_size % kPfscBlockSize != 0) {
+			return Fail("invalid PFSC layout");
+		}
+		const auto block_count = logical_size / kPfscBlockSize;
+		if (block_count == 0 || block_count > kMaxPfscBlocks ||
+		    block_count + 1 > std::numeric_limits<uint64_t>::max() / 8) {
+			return Fail("PFSC block table is too large");
+		}
+		const auto table_size = (block_count + 1) * 8;
+		if (!IsRangeValid(table_offset, table_size, data_offset)) {
+			return Fail("PFSC block table is outside the payload");
+		}
+
+		std::vector<uint8_t> table(static_cast<size_t>(table_size));
+		if (!ReadHost(m_payload_offset + table_offset, table.size(), table.data())) {
+			return Fail("cannot read the PFSC block table");
+		}
+		m_block_offsets.resize(static_cast<size_t>(block_count) + 1);
+		for (size_t i = 0; i < m_block_offsets.size(); ++i) {
+			const auto block_offset = Load64(table.data() + i * 8);
+			if (block_offset < data_offset || block_offset > m_payload_size ||
+			    (i != 0 && block_offset <= m_block_offsets[i - 1]) ||
+			    (i != 0 && block_offset - m_block_offsets[i - 1] > kPfscBlockSize)) {
+				return Fail("PFSC block offsets are invalid");
+			}
+			m_block_offsets[i] = block_offset;
+		}
+		if (m_block_offsets.front() != data_offset) {
+			return Fail("PFSC first block is invalid");
+		}
+		m_pfsc       = true;
+		m_image_size = logical_size;
+		return true;
+	}
+
+	bool ReadInnerPfs() {
+		if (m_image_size == 0 || (!m_pfsc && m_image_size > m_payload_size)) {
+			m_image_size = m_payload_size;
+		}
+		const auto read = [this](uint64_t offset, size_t size, void* data) {
+			return ReadLogical(offset, size, data);
+		};
+		PfsLayout  layout;
+		std::string parse_error;
+		uint64_t    superblock = 0;
+		if (!ParsePfsImage(read, superblock, m_image_size, true, layout, parse_error)) {
+			const auto tail_size   = std::min<uint64_t>(m_image_size, kMaxPfsTailScan);
+			const auto tail_offset = m_image_size - tail_size;
+			std::vector<uint8_t> tail(static_cast<size_t>(tail_size));
+			bool                 found = false;
+			if (ReadLogical(tail_offset, tail.size(), tail.data())) {
+				for (size_t i = 0; i + 0x10 <= tail.size(); ++i) {
+					if (Load64(tail.data() + i) != 2 ||
+					    Load64(tail.data() + i + 8) != kPfsMagic) {
+						continue;
+					}
+					PfsLayout  candidate;
+					std::string candidate_error;
+					if (ParsePfsImage(read, tail_offset + i, m_image_size, true, candidate,
+					                  candidate_error)) {
+						layout = std::move(candidate);
+						found  = true;
+						break;
+					}
+				}
+			}
+			if (!found) {
+				return Fail(parse_error.empty() ? "cannot read the inner PFS image" : parse_error);
+			}
+		}
+
+		uint32_t root_inode = layout.root_inode;
+		for (const auto& entry: layout.root_entries) {
+			if (entry.type == 3 && FoldAscii(entry.name) == "uroot") {
+				root_inode = entry.inode;
+				break;
+			}
+		}
+		m_nodes.clear();
+		m_paths.clear();
+		m_nodes.emplace_back();
+		m_paths.emplace(std::string {}, 0);
+		std::unordered_set<uint32_t> visiting;
+		if (!ParsePfsTree(layout, read, root_inode, 0, 0, visiting)) {
+			return Fail("cannot read the inner PFS directory tree");
+		}
 		return true;
 	}
 
@@ -633,7 +1057,8 @@ private:
 		if (first < 2 || first >= cluster_count) {
 			return false;
 		}
-		const auto wanted = until_end ? uint64_t {0} : (size + m_cluster_size - 1) / m_cluster_size;
+		const auto wanted =
+		    until_end ? uint64_t {0} : (size + m_cluster_size - 1) / m_cluster_size;
 		if (!until_end && wanted > m_cluster_count) {
 			return false;
 		}
@@ -651,7 +1076,7 @@ private:
 		}
 
 		std::unordered_set<uint32_t> seen;
-		auto cluster = first;
+		auto                         cluster = first;
 		while (cluster < kExfatFatEndMinimum) {
 			if (cluster < 2 || cluster >= cluster_count || !seen.insert(cluster).second ||
 			    clusters.size() >= m_cluster_count ||
@@ -700,7 +1125,8 @@ private:
 		if (!CollectClusters(first_cluster, size, contiguous, root, clusters)) {
 			return false;
 		}
-		uint64_t directory_size = root ? static_cast<uint64_t>(clusters.size()) * m_cluster_size : size;
+		uint64_t directory_size =
+		    root ? static_cast<uint64_t>(clusters.size()) * m_cluster_size : size;
 		if (directory_size > kMaxExfatDirectory) {
 			return false;
 		}
@@ -727,7 +1153,7 @@ private:
 			if (stream[0] != kExfatStream) {
 				return false;
 			}
-			const auto name_length = stream[3];
+			const auto name_length  = stream[3];
 			const auto name_entries = (static_cast<size_t>(name_length) + 14) / 15;
 			if (name_length == 0 ||
 			    name_entries > static_cast<size_t>(secondary_count - 1)) {
@@ -748,7 +1174,8 @@ private:
 			std::string name;
 			if (utf16_name.size() != name_length || !Utf16ToUtf8(utf16_name, name) ||
 			    name.empty() || name == "." || name == ".." ||
-			    name.find_first_of("/\\") != std::string::npos || name.find('\0') != std::string::npos) {
+			    name.find_first_of("/\\") != std::string::npos ||
+			    name.find('\0') != std::string::npos) {
 				return false;
 			}
 			const bool is_directory = (Load16(primary + 4) & kExfatDirectoryAttrib) != 0;
@@ -760,8 +1187,8 @@ private:
 			}
 
 			const auto& parent = m_nodes[parent_id];
-			const auto path    = parent.path.empty() ? name : parent.path + "/" + name;
-			const auto key     = FoldAscii(path);
+			const auto  path   = parent.path.empty() ? name : parent.path + "/" + name;
+			const auto  key    = FoldAscii(path);
 			if (m_paths.contains(key) || m_nodes.size() >= kMaxExfatEntries) {
 				return false;
 			}
@@ -794,20 +1221,23 @@ private:
 	}
 
 	bool ReadExfat() {
+		if (m_image_size == 0 || (!m_pfsc && m_image_size > m_payload_size)) {
+			m_image_size = m_payload_size;
+		}
 		std::array<uint8_t, 512> boot {};
 		if (m_image_size < boot.size() || !ReadLogical(0, boot.size(), boot.data()) ||
 		    std::memcmp(boot.data() + 3, "EXFAT   ", 8) != 0 ||
 		    Load16(boot.data() + 0x1FE) != 0xAA55) {
-			return false;
+			return Fail("invalid exFAT image");
 		}
 		const auto sector_shift  = boot[0x6C];
 		const auto cluster_shift = boot[0x6D];
 		if (sector_shift < 9 || sector_shift > 12 || cluster_shift > 25 ||
 		    static_cast<unsigned>(sector_shift) + cluster_shift > 31 || boot[0x6E] != 1) {
-			return false;
+			return Fail("invalid exFAT geometry");
 		}
-		const auto sector_size = 1u << sector_shift;
-		m_cluster_size = sector_size << cluster_shift;
+		const auto sector_size    = 1u << sector_shift;
+		m_cluster_size            = sector_size << cluster_shift;
 		const auto volume_sectors = Load64(boot.data() + 0x48);
 		const auto fat_sector     = Load32(boot.data() + 0x50);
 		const auto fat_sectors    = Load32(boot.data() + 0x54);
@@ -817,23 +1247,24 @@ private:
 		if (volume_sectors == 0 || volume_sectors > m_image_size / sector_size ||
 		    m_cluster_count == 0 || root_cluster < 2 ||
 		    root_cluster >= static_cast<uint64_t>(m_cluster_count) + 2) {
-			return false;
+			return Fail("invalid exFAT volume");
 		}
 		const auto volume_bytes = volume_sectors * sector_size;
 		const auto fat_offset   = static_cast<uint64_t>(fat_sector) * sector_size;
 		const auto fat_bytes    = static_cast<uint64_t>(fat_sectors) * sector_size;
 		m_heap_offset           = static_cast<uint64_t>(heap_sector) * sector_size;
-		const auto required_fat = (static_cast<uint64_t>(m_cluster_count) + 2) * sizeof(uint32_t);
-		const auto heap_bytes   = static_cast<uint64_t>(m_cluster_count) * m_cluster_size;
+		const auto required_fat =
+		    (static_cast<uint64_t>(m_cluster_count) + 2) * sizeof(uint32_t);
+		const auto heap_bytes = static_cast<uint64_t>(m_cluster_count) * m_cluster_size;
 		if (!IsRangeValid(fat_offset, fat_bytes, volume_bytes) ||
 		    fat_bytes < required_fat || required_fat > kMaxExfatFatBytes ||
 		    !IsRangeValid(m_heap_offset, heap_bytes, volume_bytes)) {
-			return false;
+			return Fail("invalid exFAT allocation table");
 		}
 
 		std::vector<uint8_t> fat_data(static_cast<size_t>(required_fat));
 		if (!ReadLogical(fat_offset, fat_data.size(), fat_data.data())) {
-			return false;
+			return Fail("cannot read the exFAT allocation table");
 		}
 		m_fat.resize(static_cast<size_t>(m_cluster_count) + 2);
 		for (size_t i = 0; i < m_fat.size(); ++i) {
@@ -843,7 +1274,10 @@ private:
 		m_nodes.push_back(Node {});
 		m_paths.emplace(std::string {}, 0);
 		std::unordered_set<uint32_t> visited;
-		return ParseDirectory(0, root_cluster, 0, false, true, 0, visited);
+		if (!ParseDirectory(0, root_cluster, 0, false, true, 0, visited)) {
+			return Fail("cannot read the exFAT root directory");
+		}
+		return true;
 	}
 
 	static std::string NormalizeMember(std::string_view member) {
@@ -855,31 +1289,31 @@ private:
 		return FoldAscii(normalized);
 	}
 
-	File m_file;
-	std::mutex m_mutex;
-	uint32_t m_pfs_block_size = 0;
-	uint32_t m_inner_pfs_block_size = 0;
-	uint64_t m_payload_offset = 0;
-	uint64_t m_payload_size = 0;
-	uint64_t m_image_size = 0;
-	std::vector<PfsInode> m_inodes;
-	std::vector<PfsInode> m_inner_inodes;
+	File        m_file;
+	bool        m_allow_signed = false;
+	std::mutex  m_mutex;
+	uint64_t    m_payload_offset = 0;
+	uint64_t    m_payload_size   = 0;
+	uint64_t    m_image_size     = 0;
+	bool        m_pfsc           = false;
 	std::vector<uint64_t> m_block_offsets;
-	std::vector<uint8_t> m_compressed = std::vector<uint8_t>(kPfscBlockSize);
+	std::vector<uint8_t>  m_compressed = std::vector<uint8_t>(kPfscBlockSize);
 	std::array<PfscCacheBlock, 4> m_cache {};
-	uint64_t m_cache_age = 0;
-	uint32_t m_cluster_size = 0;
-	uint32_t m_cluster_count = 0;
-	uint64_t m_heap_offset = 0;
+	uint64_t              m_cache_age    = 0;
+	uint32_t              m_cluster_size = 0;
+	uint32_t              m_cluster_count = 0;
+	uint64_t              m_heap_offset  = 0;
 	std::vector<uint32_t> m_fat;
-	std::vector<Node> m_nodes;
+	std::vector<Node>     m_nodes;
 	std::unordered_map<std::string, uint64_t> m_paths;
+	std::string           m_error;
 };
 
 } // namespace
 
-std::shared_ptr<ArchiveReader> OpenFFPFSCArchive(const std::filesystem::path& path) {
-	return FFPFSCReader::Open(path);
+std::shared_ptr<ArchiveReader> OpenFFPFSCArchive(const std::filesystem::path& path,
+                                                 std::string* error) {
+	return PfsArchiveReader::Open(path, error);
 }
 
 } // namespace Common
