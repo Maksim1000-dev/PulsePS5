@@ -18,17 +18,24 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using Buf = std::vector<u8>;
 
-struct Bad {};  // thrown on out-of-range access (C# IndexOutOfRangeException)
+thread_local bool g_bad = false;  // sticky out-of-range flag (builds run without exceptions)
 
 constexpr int kChunkMax = 0x20000;
 constexpr int kSeedSize = 8;
 
 inline u8 ix(const Buf& b, long long i) {
-  if (i < 0 || (size_t)i >= b.size()) throw Bad{};
+  if (i < 0 || (size_t)i >= b.size()) {
+    g_bad = true;
+    return 0;
+  }
   return b[(size_t)i];
 }
 inline u8& wx(Buf& b, long long i) {
-  if (i < 0 || (size_t)i >= b.size()) throw Bad{};
+  if (i < 0 || (size_t)i >= b.size()) {
+    g_bad = true;
+    static thread_local u8 dummy = 0;
+    return dummy;
+  }
   return b[(size_t)i];
 }
 inline u8 at0(const Buf& b, long long i) { return (i >= 0 && (size_t)i < b.size()) ? b[(size_t)i] : 0; }
@@ -941,8 +948,8 @@ KrakenStatus kraken_decode_block(const uint8_t* payload, size_t payload_n, int f
                                  uint8_t* out, size_t out_n) {
   if (out_n == 0) return payload_n == 0 ? KrakenStatus::Success : KrakenStatus::Malformed;
   if (payload_n > (1u << 24) || out_n > (1u << 24)) return KrakenStatus::Malformed;
-  try {
-    Buf src(payload, payload + payload_n);
+  g_bad = false;
+  Buf src(payload, payload + payload_n);
     Buf outBuf(out_n);
     const int dstLen = (int)out_n;
     bool chunk0NewLz = (flags & 0x02) != 0;
@@ -964,10 +971,8 @@ KrakenStatus kraken_decode_block(const uint8_t* payload, size_t payload_n, int f
                        : DecodeStoredOrBare(src, first_chunk_comp, chunk1Comp, outBuf, kChunkMax, chunk1Dst);
     }
     if (st == KrakenStatus::Success) memcpy(out, outBuf.data(), out_n);
+    if (g_bad) return KrakenStatus::Malformed;
     return st;
-  } catch (const Bad&) {
-    return KrakenStatus::Malformed;
-  }
 }
 
 }  // namespace ps5
