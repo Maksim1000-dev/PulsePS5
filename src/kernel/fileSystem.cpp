@@ -45,6 +45,7 @@ class MountPoints {
 public:
 	struct MountPair {
 		std::filesystem::path dir;
+		std::filesystem::path overlay;
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
 		bool                                   read_only;
@@ -56,6 +57,7 @@ public:
 	KYTY_CLASS_NO_COPY(MountPoints);
 
 	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only);
+	void MountOverlay(const std::string& point, const std::filesystem::path& overlay);
 	void Umount(const std::string& folder_or_point);
 
 	[[nodiscard]] std::filesystem::path ResolvePath(std::string_view mounted_name,
@@ -291,6 +293,18 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	m_mount_pairs.push_back(std::move(p));
 }
 
+void MountPoints::MountOverlay(const std::string& point, const std::filesystem::path& overlay) {
+	Common::LockGuard lock(m_mutex);
+
+	const auto point_str = Common::FixDirectorySlash(point);
+	const auto it        = std::find_if(
+	    m_mount_pairs.begin(), m_mount_pairs.end(),
+	    [&point_str](const MountPair& p) { return p.point == point_str; });
+	if (it != m_mount_pairs.end()) {
+		it->overlay = overlay;
+	}
+}
+
 void MountPoints::Umount(const std::string& folder_or_point) {
 	Common::LockGuard lock(m_mutex);
 
@@ -394,6 +408,17 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		}
 
 		const auto native_rel_path = Common::PathFromUtf8(rel_path);
+		if (!p.overlay.empty() && !native_rel_path.empty()) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			const auto overlay_path = p.overlay / native_rel_path;
+#else
+			const auto overlay_path = ResolvePathIgnoringCase(p.overlay / native_rel_path);
+#endif
+			const auto overlay_info = Common::File::GetInfo(overlay_path);
+			if (overlay_info && overlay_info->is_file) {
+				return overlay_path;
+			}
+		}
 		if (Common::IsArchivePath(p.dir)) {
 			return p.dir / native_rel_path;
 		}
@@ -435,6 +460,10 @@ void Shutdown() {
 void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only) {
 
 	g_mount_points->Mount(folder, point, read_only);
+}
+
+void MountOverlay(const std::string& point, const std::filesystem::path& overlay) {
+	g_mount_points->MountOverlay(point, overlay);
 }
 
 void Umount(const std::string& folder_or_point) {

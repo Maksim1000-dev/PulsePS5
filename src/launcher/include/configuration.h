@@ -117,6 +117,7 @@ public:
 	QString     game_path;   /* Launcher-unique game path */
 	QString     addons_dir;  /* Global setting; not saved per game. */
 	QStringList addcont;     /* User add-ons ("LABEL" or "LABEL=DIR"), saved by title ID. */
+	QStringList backports;   /* Backport overlay folders or ZIPs, saved by title ID. */
 	bool        custom_settings = false;
 	bool        pro_supported   = false; /* attribute3 bit 22 from sce_sys/param.json */
 	bool        activity_intent = false; /* launchActivity in sce_sys/param.json gameIntent */

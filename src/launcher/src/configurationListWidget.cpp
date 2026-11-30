@@ -83,6 +83,7 @@ constexpr char CONF_GAME_DIR[]     = "game_dir";
 constexpr char CONF_GAME_DIRS[]    = "game_dirs";
 constexpr char CONF_ADDONS_DIR[]   = "addons_dir";
 constexpr char CONF_ADDCONT[]      = "AdditionalContent";
+constexpr char CONF_BACKPORTS[]    = "Backports";
 constexpr char CONF_GLOBAL[]       = "GlobalConfiguration";
 constexpr char SAVE_DATA_DIR[]     = "_SaveData";
 
@@ -361,6 +362,13 @@ void ConfigurationListWidget::WriteSettings() {
 	}
 	s->endGroup();
 
+	s->remove(CONF_BACKPORTS);
+	s->beginGroup(CONF_BACKPORTS);
+	for (auto it = m_backports.constBegin(); it != m_backports.constEnd(); ++it) {
+		s->setValue(it.key(), it.value());
+	}
+	s->endGroup();
+
 	s->remove(CONF_GLOBAL);
 	s->beginGroup(CONF_GLOBAL);
 	m_global_info.WriteSettings(s.get());
@@ -412,6 +420,13 @@ void ConfigurationListWidget::ReadSettings() {
 	s->beginGroup(CONF_ADDCONT);
 	for (const auto& title_id: s->childKeys()) {
 		m_addcont.insert(title_id, SettingsStringList(s->value(title_id)));
+	}
+	s->endGroup();
+
+	m_backports.clear();
+	s->beginGroup(CONF_BACKPORTS);
+	for (const auto& title_id: s->childKeys()) {
+		m_backports.insert(title_id, SettingsStringList(s->value(title_id)));
 	}
 	s->endGroup();
 
@@ -481,6 +496,7 @@ ConfigurationListWidget::CreateConfiguration(const ConfigurationItem& item) cons
 	info->host_input_mapping = m_global_info.host_input_mapping;
 	info->addons_dir         = m_addons_dir;
 	info->addcont            = m_addcont.value(item.GetInfo().title_id.trimmed().toUpper());
+	info->backports          = m_backports.value(item.GetInfo().title_id.trimmed().toUpper());
 	return info;
 }
 
@@ -525,6 +541,26 @@ static QString GetLocalizedTitleName(const QJsonObject& root) {
 		}
 	}
 
+	return {};
+}
+
+static QString GetArchiveVersion(const QString& path) {
+	const QFileInfo info(path);
+	static const QRegularExpression folder_pattern(
+	    QStringLiteral("v(\\d{2}\\.\\d{3}\\.\\d{3})"),
+	    QRegularExpression::CaseInsensitiveOption);
+	auto match = folder_pattern.match(info.absolutePath());
+	if (match.hasMatch()) {
+		return match.captured(1);
+	}
+
+	static const QRegularExpression file_pattern(
+	    QStringLiteral("-V(\\d{2})(\\d{2})(?:\\.pkg|\\.fpkg)$"),
+	    QRegularExpression::CaseInsensitiveOption);
+	match = file_pattern.match(info.fileName());
+	if (match.hasMatch()) {
+		return match.captured(1) + QStringLiteral(".") + match.captured(2);
+	}
 	return {};
 }
 
@@ -701,10 +737,13 @@ void ConfigurationListWidget::ScanGameDirectory() {
 		}
 		found_games.insert(game_key);
 
-		const auto metadata =
+		auto metadata =
 		    GetGameMetadata(GameContent::ReadFile(base, QStringLiteral("sce_sys/param.json"),
 		                                          GameContent::MaxMetadataSize),
-		                    fallback);
+		                    archive ? QDir(QFileInfo(base).absolutePath()).dirName() : fallback);
+		if (archive && metadata.gameVersion.isEmpty()) {
+			metadata.gameVersion = GetArchiveVersion(base);
+		}
 		auto info = std::make_unique<Configuration>();
 		info->custom_settings =
 		    FindCustomInfo(&m_custom_infos, game_path, legacy_game_path) != nullptr;
@@ -1331,11 +1370,20 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 			        const auto title_id = item->GetInfo().title_id.trimmed().toUpper();
 			        auto*      dialog   = new AdditionalContentDialog(
 			            item->GetInfo(), m_addons_dir, m_addcont.value(title_id),
+			            m_backports.value(title_id),
 			            [this, title_id](const QStringList& entries) {
 				            if (entries.isEmpty()) {
 					            m_addcont.remove(title_id);
 				            } else {
 					            m_addcont.insert(title_id, entries);
+				            }
+				            WriteSettings();
+			            },
+			            [this, title_id](const QStringList& entries) {
+				            if (entries.isEmpty()) {
+					            m_backports.remove(title_id);
+				            } else {
+					            m_backports.insert(title_id, entries);
 				            }
 				            WriteSettings();
 			            },

@@ -53,6 +53,8 @@ struct Lifecycle {
 };
 
 void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only = false);
+// Reads files from overlay first, then from the mount's folder. overlay must be a host directory.
+void                  MountOverlay(const std::string& point, const std::filesystem::path& overlay);
 void                  Umount(const std::string& folder_or_point);
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);

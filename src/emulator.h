@@ -16,6 +16,7 @@ struct RunOptions {
 	std::filesystem::path                game_patch;
 	std::filesystem::path                addcont_dir;
 	std::vector<Common::AddContentEntry> addcont;
+	std::vector<std::filesystem::path>   overlays;
 };
 
 void Run(const RunOptions& options);

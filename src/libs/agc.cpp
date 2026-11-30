@@ -2878,6 +2878,10 @@ uint32_t* KYTY_SYSV_ABI AgcAcbEventWrite(CommandBuffer* buf, uint8_t event_type,
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcAcbEventWriteGetSize() {
+	return 2 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbAcquireMem(CommandBuffer* buf, uint8_t engine, uint32_t cb_db_op,
                                          uint32_t gcr_cntl, const volatile void* base,
                                          uint64_t size_bytes, uint32_t poll_cycles) {
@@ -2935,6 +2939,14 @@ uint32_t KYTY_SYSV_ABI AgcAcbAcquireMemGetSize() {
 	PRINT_NAME();
 
 	return AgcDcbAcquireMemGetSize();
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize() {
+	return 9 * sizeof(uint32_t);
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbAtomicMemGetSize() {
+	return AgcDcbAtomicMemGetSize();
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbCondExec(CommandBuffer* buf, const volatile uint32_t* address,
@@ -3011,6 +3023,10 @@ uint32_t* KYTY_SYSV_ABI AgcAcbRewind(CommandBuffer* buf, uint8_t initial_state, 
 		cmd[1] |= (static_cast<uint32_t>(offload & 0x1u) << 24u);
 	}
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbRewindGetSize() {
+	return AgcDcbRewindGetSize();
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
@@ -3201,6 +3217,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbStallCommandBufferParser(CommandBuffer* buf) {
 	cmd[1] = 0;
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbStallCommandBufferParserGetSize() {
+	return 2 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbCopyData(CommandBuffer* buf, uint8_t dst, uint8_t dst_cache_policy,

@@ -33,6 +33,7 @@ static void PrintUsage() {
 	::printf(
 	    "  --addcont <label>[=<dir>]            Add-on (DLC) by entitlement label with its data in\n"
 	    "                                       <dir>, or license only without <dir>. Repeatable.\n");
+	::printf("  --overlay <dir|zip>                  Backport overlay folder or ZIP. Repeatable.\n");
 	::printf("  --screen-width <num>                 Window width. Default: 1280.\n");
 	::printf("  --screen-height <num>                Window height. Default: 720.\n");
 	::printf(
@@ -341,6 +342,8 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.addcont.push_back(std::move(*entry));
+		} else if (arg == "--overlay") {
+			options.overlays.emplace_back(Common::PathFromUtf8(Common::FixFilenameSlash(value)));
 		} else if (arg == "--screen-width") {
 			if (!ParseUint32(value, options.config.screen_width) ||
 			    options.config.screen_width == 0) {

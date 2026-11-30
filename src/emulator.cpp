@@ -11,6 +11,7 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "common/zip.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -26,8 +27,11 @@
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <thread>
 
 namespace Emulator {
@@ -131,6 +135,85 @@ static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = fal
 	}
 }
 
+static uint64_t OverlayCacheKey(std::string_view value) {
+	uint64_t hash = 1469598103934665603ull;
+	for (const auto ch: value) {
+		hash ^= static_cast<uint8_t>(ch);
+		hash *= 1099511628211ull;
+	}
+	return hash;
+}
+
+static std::filesystem::path ResolveOverlay(const std::filesystem::path& path) {
+	std::error_code ec;
+	if (std::filesystem::is_directory(path, ec)) {
+		return Common::FindOverlayRoot(path);
+	}
+	if (!std::filesystem::is_regular_file(path, ec)) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Overlay: skipped missing path: {}\n", Common::PathToString(path)));
+		return {};
+	}
+
+	auto extension = path.extension().string();
+	std::ranges::transform(extension, extension.begin(), [](unsigned char ch) {
+		return static_cast<char>(std::tolower(ch));
+	});
+	if (extension != ".zip") {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Overlay: unsupported file type: {}\n", Common::PathToString(path)));
+		return {};
+	}
+
+	const auto size = std::filesystem::file_size(path, ec);
+	if (ec) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Overlay: cannot read {}: {}\n", Common::PathToString(path), ec.message()));
+		return {};
+	}
+	const auto modified = std::filesystem::last_write_time(path, ec);
+	if (ec) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Overlay: cannot read {}: {}\n", Common::PathToString(path), ec.message()));
+		return {};
+	}
+
+	const auto key = Common::PathToString(path) + "|" + std::to_string(size) + "|" +
+	                 std::to_string(modified.time_since_epoch().count());
+	auto cache_root = std::filesystem::temp_directory_path(ec);
+	if (ec) {
+		cache_root = path.parent_path() / ".pulseps5-overlays";
+	} else {
+		cache_root /= "PulsePS5";
+		cache_root /= "overlays";
+	}
+	if (!Common::File::CreateDirectories(cache_root)) {
+		Log::WriteToConsoleAndLog(fmt::format("Overlay: cannot create cache folder: {}\n",
+		                                      Common::PathToString(cache_root)));
+		return {};
+	}
+
+	const auto cache = cache_root / fmt::format("{:016x}", OverlayCacheKey(key));
+	const auto marker = cache / ".complete";
+	if (!Common::File::IsFileExisting(marker)) {
+		std::error_code remove_error;
+		std::filesystem::remove_all(cache, remove_error);
+		std::string error;
+		if (!Common::ExtractZip(path, cache, &error)) {
+			Log::WriteToConsoleAndLog(fmt::format("Overlay: cannot extract {}: {}\n",
+			                                      Common::PathToString(path), error));
+			return {};
+		}
+		Common::File complete;
+		if (complete.Create(marker)) {
+			uint32_t written = 0;
+			complete.Write(key.data(), static_cast<uint32_t>(key.size()), &written);
+			complete.Close();
+		}
+	}
+	return Common::FindOverlayRoot(cache);
+}
+
 static void Execute(const std::filesystem::path& game_patch) {
 	std::thread([game_patch] {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
@@ -176,6 +259,16 @@ void Run(const RunOptions& options) {
 	// /hostapp mounts the same folder writable.
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
+
+	for (const auto& overlay: options.overlays) {
+		const auto root = ResolveOverlay(overlay);
+		if (root.empty()) {
+			continue;
+		}
+		Libs::LibKernel::FileSystem::MountOverlay("/app0", root);
+		Log::WriteToConsoleAndLog(fmt::format("Overlay: {} -> {}\n", Common::PathToString(overlay),
+		                                      Common::PathToString(root)));
+	}
 
 	MountSandboxDirs();
 

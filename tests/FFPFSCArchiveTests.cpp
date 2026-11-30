@@ -1,5 +1,6 @@
 #include "common/archive.h"
 #include "common/file.h"
+#include "common/zip.h"
 
 #include <zlib.h>
 
@@ -467,6 +468,132 @@ void CheckPackage(const std::filesystem::path& path) {
 	      "read a PKG file spanning PFSC block boundaries");
 }
 
+struct ZipTestEntry {
+	std::string          name;
+	std::vector<uint8_t> data;
+	bool                 deflate = false;
+};
+
+std::vector<uint8_t> MakeZip(const std::vector<ZipTestEntry>& entries) {
+	std::vector<uint8_t> zip;
+	const auto put16 = [&zip](uint16_t value) {
+		zip.push_back(static_cast<uint8_t>(value));
+		zip.push_back(static_cast<uint8_t>(value >> 8u));
+	};
+	const auto put32 = [&zip](uint32_t value) {
+		for (int i = 0; i < 4; ++i) {
+			zip.push_back(static_cast<uint8_t>(value >> (i * 8)));
+		}
+	};
+
+	struct Central {
+		uint32_t crc          = 0;
+		uint32_t compressed   = 0;
+		uint32_t uncompressed = 0;
+		uint32_t offset       = 0;
+		uint16_t method       = 0;
+		std::string name;
+	};
+	std::vector<Central> central;
+
+	for (const auto& entry: entries) {
+		std::vector<uint8_t> stored = entry.data;
+		uint16_t             method = 0;
+		if (entry.deflate) {
+			uLongf compressed_size = compressBound(static_cast<uLong>(entry.data.size()));
+			std::vector<uint8_t> compressed(compressed_size);
+			Check(compress2(compressed.data(), &compressed_size, entry.data.data(),
+			                static_cast<uLong>(entry.data.size()), Z_BEST_COMPRESSION) == Z_OK,
+			      "compress a zip test entry");
+			// Strip the zlib wrapper: ZIP stores raw DEFLATE.
+			stored.assign(compressed.begin() + 2, compressed.begin() + compressed_size - 4);
+			method = 8;
+		}
+
+		Central info;
+		info.crc          = static_cast<uint32_t>(crc32(0, entry.data.data(), entry.data.size()));
+		info.compressed   = static_cast<uint32_t>(stored.size());
+		info.uncompressed = static_cast<uint32_t>(entry.data.size());
+		info.offset       = static_cast<uint32_t>(zip.size());
+		info.method       = method;
+		info.name         = entry.name;
+
+		put32(0x04034b50u);
+		put16(20);
+		put16(0);
+		put16(method);
+		put16(0);
+		put16(0);
+		put32(info.crc);
+		put32(info.compressed);
+		put32(info.uncompressed);
+		put16(static_cast<uint16_t>(entry.name.size()));
+		put16(0);
+		zip.insert(zip.end(), entry.name.begin(), entry.name.end());
+		zip.insert(zip.end(), stored.begin(), stored.end());
+		central.push_back(std::move(info));
+	}
+
+	const auto central_offset = static_cast<uint32_t>(zip.size());
+	for (const auto& info: central) {
+		put32(0x02014b50u);
+		put16(20);
+		put16(20);
+		put16(0);
+		put16(info.method);
+		put16(0);
+		put16(0);
+		put32(info.crc);
+		put32(info.compressed);
+		put32(info.uncompressed);
+		put16(static_cast<uint16_t>(info.name.size()));
+		put16(0);
+		put16(0);
+		put16(0);
+		put16(0);
+		put32(0);
+		put32(info.offset);
+		zip.insert(zip.end(), info.name.begin(), info.name.end());
+	}
+	const auto central_size = static_cast<uint32_t>(zip.size()) - central_offset;
+
+	put32(0x06054b50u);
+	put16(0);
+	put16(0);
+	put16(static_cast<uint16_t>(central.size()));
+	put16(static_cast<uint16_t>(central.size()));
+	put32(central_size);
+	put32(central_offset);
+	put16(0);
+	return zip;
+}
+
+void CheckZipOverlay(const std::filesystem::path& directory) {
+	std::filesystem::create_directories(directory);
+	const std::string param = R"({"titleId":"TEST00003"})";
+	std::vector<uint8_t> eboot(1300);
+	for (size_t i = 0; i < eboot.size(); ++i) {
+		eboot[i] = static_cast<uint8_t>((i * 13 + i / 3) % 249);
+	}
+	const auto zip = MakeZip({{"backport/eboot.bin", eboot, true},
+	                          {"backport/sce_sys/param.json",
+	                           std::vector<uint8_t>(param.begin(), param.end()), false}});
+	const auto zip_path = directory / "backport.zip";
+	WriteFile(zip_path, zip);
+
+	const auto output = directory / "overlay";
+	std::string error;
+	Check(Common::ExtractZip(zip_path, output, &error), "extract a backport ZIP");
+	Check(Common::FindOverlayRoot(output) == output / "backport",
+	      "find the backport root inside a ZIP");
+
+	Common::File file(output / "backport" / "eboot.bin", Common::File::Mode::Read);
+	const auto  actual = file.ReadWholeBuffer();
+	Check(actual.size() == eboot.size() &&
+	          std::memcmp(actual.data(), eboot.data(), eboot.size()) == 0,
+	      "read a deflated backport file");
+}
+
 void CheckEncryptedPackage(const std::filesystem::path& path) {
 	std::vector<uint8_t> eboot(64, 0x11);
 	const auto exfat = MakeExfatImage(eboot, "{}", {});
@@ -494,6 +621,7 @@ int main() {
 	CheckNestedPfsImage(temporary.Path() / "nested_pfs.ffpfsc");
 	CheckPfsPackage(temporary.Path() / "raw.pkg");
 	CheckPackage(temporary.Path() / "game.pkg");
+	CheckZipOverlay(temporary.Path() / "zip");
 	CheckEncryptedPackage(temporary.Path() / "encrypted.fpkg");
 	CheckCorruptPfsc(temporary.Path() / "corrupt.ffpfsc");
 

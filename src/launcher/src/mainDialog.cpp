@@ -359,6 +359,9 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	for (const auto& entry: info.addcont) {
 		args << "--addcont" << entry;
 	}
+	for (const auto& overlay: info.backports) {
+		args << "--overlay" << overlay;
+	}
 
 	const auto patch_plan = Cheats::PlanPath(info.title_id);
 	if (QFileInfo::exists(patch_plan)) {

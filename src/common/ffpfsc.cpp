@@ -1194,20 +1194,38 @@ private:
 		if (!ReadHost(cnt_off + table_off, table.size(), table.data())) {
 			return;
 		}
-		bool     have_icon = false;
-		uint64_t icon_off  = 0;
-		uint64_t icon_size = 0;
+		bool     have_icon  = false;
+		bool     have_param = false;
+		bool     have_snd0  = false;
+		uint64_t icon_off   = 0;
+		uint64_t icon_size  = 0;
+		uint64_t param_off  = 0;
+		uint64_t param_size = 0;
+		uint64_t snd0_off   = 0;
+		uint64_t snd0_size  = 0;
 		for (uint32_t i = 0; i < count; ++i) {
 			const auto* p = table.data() + static_cast<size_t>(i) * 32;
-			if (LoadBe32(p) != 0x1200 || (LoadBe32(p + 8) & 0x80000000u) != 0) {
+			if ((LoadBe32(p + 8) & 0x80000000u) != 0) {
 				continue;
 			}
-			const auto off = LoadBe32(p + 16);
+			const auto id   = LoadBe32(p);
+			const auto off  = LoadBe32(p + 16);
 			const auto size = LoadBe32(p + 20);
-			if (off != 0 && size != 0 && cnt_off + off + size <= m_file.Size()) {
+			if (off == 0 || size == 0 || cnt_off + off + size > m_file.Size()) {
+				continue;
+			}
+			if (id == 0x1200) {
 				have_icon = true;
 				icon_off  = cnt_off + off;
 				icon_size = size;
+			} else if (id == 0x2000) {
+				have_param = true;
+				param_off  = cnt_off + off;
+				param_size = size;
+			} else if (id == 0x1240) {
+				have_snd0 = true;
+				snd0_off  = cnt_off + off;
+				snd0_size = size;
 			}
 		}
 
@@ -1241,6 +1259,26 @@ private:
 			icon.from_cnt   = true;
 			icon.cnt_offset = icon_off;
 			add_node(std::move(icon));
+		}
+		if (have_param && !m_paths.contains("sce_sys/param.json")) {
+			Node param;
+			param.name       = "param.json";
+			param.path       = "sce_sys/param.json";
+			param.size       = param_size;
+			param.is_file    = true;
+			param.from_cnt   = true;
+			param.cnt_offset = param_off;
+			add_node(std::move(param));
+		}
+		if (have_snd0 && !m_paths.contains("sce_sys/snd0.at9")) {
+			Node snd0;
+			snd0.name       = "snd0.at9";
+			snd0.path       = "sce_sys/snd0.at9";
+			snd0.size       = snd0_size;
+			snd0.is_file    = true;
+			snd0.from_cnt   = true;
+			snd0.cnt_offset = snd0_off;
+			add_node(std::move(snd0));
 		}
 
 		char content_id[0x31] = {};

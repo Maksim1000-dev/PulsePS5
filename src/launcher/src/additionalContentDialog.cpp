@@ -8,6 +8,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -18,15 +19,16 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
-AdditionalContentDialog::AdditionalContentDialog(const Configuration& game, const QString& folder,
-                                                 QStringList                             entries,
-                                                 std::function<void(const QStringList&)> save,
-                                                 QWidget*                                parent)
+AdditionalContentDialog::AdditionalContentDialog(
+    const Configuration& game, const QString& folder, QStringList entries, QStringList backports,
+    std::function<void(const QStringList&)> save,
+    std::function<void(const QStringList&)> save_backports, QWidget* parent)
     : QDialog(parent), m_title_id(game.title_id.trimmed().toUpper()), m_folder(folder),
-      m_entries(std::move(entries)), m_save(std::move(save)) {
+      m_entries(std::move(entries)), m_backports(std::move(backports)), m_save(std::move(save)),
+      m_save_backports(std::move(save_backports)) {
 	setAttribute(Qt::WA_DeleteOnClose);
 	setWindowTitle(tr("Additional Content - %1").arg(game.name));
-	resize(720, 480);
+	resize(760, 560);
 
 	QPixmap icon;
 	icon.loadFromData(GameContent::ReadFile(game.basedir, QStringLiteral("sce_sys/icon0.png"),
@@ -72,6 +74,32 @@ AdditionalContentDialog::AdditionalContentDialog(const Configuration& game, cons
 	m_status->setWordWrap(true);
 	layout->addWidget(m_status);
 
+	auto* backport_label = new QLabel(tr("Backports (file overlay)"), this);
+	backport_label->setStyleSheet(QStringLiteral("font-weight: bold;"));
+	layout->addWidget(backport_label);
+
+	m_backport_list = new QListWidget(this);
+	m_backport_list->setIconSize(QSize(32, 32));
+	m_backport_list->setSpacing(2);
+	m_backport_list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+	m_backport_list->setMaximumHeight(130);
+	layout->addWidget(m_backport_list);
+
+	auto* backport_buttons = new QHBoxLayout;
+	auto* add_folder       = new QPushButton(tr("Add folder..."), this);
+	auto* add_zip          = new QPushButton(tr("Add ZIP..."), this);
+	m_backport_remove      = new QPushButton(tr("Remove"), this);
+	backport_buttons->addWidget(add_folder);
+	backport_buttons->addWidget(add_zip);
+	backport_buttons->addStretch();
+	backport_buttons->addWidget(m_backport_remove);
+	layout->addLayout(backport_buttons);
+
+	m_backport_status = new QLabel(this);
+	m_backport_status->setTextFormat(Qt::PlainText);
+	m_backport_status->setWordWrap(true);
+	layout->addWidget(m_backport_status);
+
 	auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
 	auto* refresh = buttons->addButton(tr("Refresh"), QDialogButtonBox::ActionRole);
 	m_open        = buttons->addButton(tr("Open folder"), QDialogButtonBox::ActionRole);
@@ -84,6 +112,16 @@ AdditionalContentDialog::AdditionalContentDialog(const Configuration& game, cons
 	connect(m_list, &QListWidget::currentItemChanged, this, [this](const QListWidgetItem* item) {
 		m_remove->setEnabled(item != nullptr && item->data(Qt::UserRole).isValid());
 	});
+	connect(add_folder, &QPushButton::clicked, this,
+	        &AdditionalContentDialog::AddBackportFolder);
+	connect(add_zip, &QPushButton::clicked, this, &AdditionalContentDialog::AddBackportZip);
+	connect(m_backport_remove, &QPushButton::clicked, this,
+	        &AdditionalContentDialog::RemoveBackport);
+	connect(m_backport_list, &QListWidget::currentItemChanged, this,
+	        [this](const QListWidgetItem* item) {
+		        m_backport_remove->setEnabled(item != nullptr &&
+		                                      item->data(Qt::UserRole).isValid());
+	        });
 	connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::close);
 
 	Scan();
@@ -132,6 +170,85 @@ void AdditionalContentDialog::Scan() {
 		m_status->setText(
 		    tr("No add-ons found for this game in:\n%1").arg(QDir::toNativeSeparators(m_folder)));
 	}
+
+	ScanBackports();
+}
+
+void AdditionalContentDialog::ScanBackports() {
+	m_backport_list->clear();
+	for (const auto& path: m_backports) {
+		const QFileInfo info(path);
+		QString         text;
+		if (info.isDir()) {
+			text = tr("%1\nFolder").arg(QDir::toNativeSeparators(path));
+		} else if (info.isFile()) {
+			text = tr("%1\nZIP archive").arg(QDir::toNativeSeparators(path));
+		} else {
+			text = tr("%1\nNot found").arg(QDir::toNativeSeparators(path));
+		}
+		auto* item = new QListWidgetItem(m_game_icon, text, m_backport_list);
+		item->setData(Qt::UserRole, path);
+		item->setToolTip(QDir::toNativeSeparators(path));
+	}
+	m_backport_remove->setEnabled(false);
+	if (m_backports.isEmpty()) {
+		m_backport_status->setText(
+		    tr("No backport overlays. Add a folder or ZIP with replacement game files; the "
+		       "package image is not modified."));
+	} else {
+		m_backport_status->setText(
+		    tr("%n backport overlay(s). Files replace game files at launch; the package image is "
+		       "not modified.",
+		       nullptr, static_cast<int>(m_backports.size())));
+	}
+}
+
+void AdditionalContentDialog::AddBackportFolder() {
+	const auto start = m_backports.isEmpty()
+	                       ? QString()
+	                       : QFileInfo(m_backports.last()).absolutePath();
+	const auto dir =
+	    QFileDialog::getExistingDirectory(this, tr("Backport folder"), start);
+	if (!dir.isEmpty()) {
+		AddBackport(QDir(dir).absolutePath());
+	}
+}
+
+void AdditionalContentDialog::AddBackportZip() {
+	const auto start = m_backports.isEmpty()
+	                       ? QString()
+	                       : QFileInfo(m_backports.last()).absolutePath();
+	const auto file = QFileDialog::getOpenFileName(this, tr("Backport ZIP"), start,
+	                                               tr("ZIP archives (*.zip)"));
+	if (!file.isEmpty()) {
+		AddBackport(QFileInfo(file).absoluteFilePath());
+	}
+}
+
+void AdditionalContentDialog::AddBackport(const QString& path) {
+	const QFileInfo info(path);
+	if (!info.exists()) {
+		m_backport_status->setText(
+		    tr("The backport path does not exist:\n%1").arg(QDir::toNativeSeparators(path)));
+		return;
+	}
+	if (info.isFile() && info.suffix().compare(QStringLiteral("zip"), Qt::CaseInsensitive) != 0) {
+		m_backport_status->setText(tr("Only folders and ZIP archives can be added."));
+		return;
+	}
+
+	const auto absolute = info.absoluteFilePath();
+	if (m_backports.contains(absolute)) {
+		m_backport_status->setText(
+		    tr("This backport is already in the list:\n%1").arg(QDir::toNativeSeparators(absolute)));
+		return;
+	}
+
+	m_backports.append(absolute);
+	m_save_backports(m_backports);
+	ScanBackports();
+	m_backport_status->setText(
+	    tr("Added backport: %1").arg(QDir::toNativeSeparators(absolute)));
 }
 
 void AdditionalContentDialog::Add() {
@@ -153,7 +270,21 @@ void AdditionalContentDialog::Add() {
 }
 
 void AdditionalContentDialog::Remove() {
-	m_entries.removeOne(m_list->currentItem()->data(Qt::UserRole).toString());
+	auto* item = m_list->currentItem();
+	if (item == nullptr) {
+		return;
+	}
+	m_entries.removeOne(item->data(Qt::UserRole).toString());
 	m_save(m_entries);
 	Scan();
+}
+
+void AdditionalContentDialog::RemoveBackport() {
+	auto* item = m_backport_list->currentItem();
+	if (item == nullptr) {
+		return;
+	}
+	m_backports.removeOne(item->data(Qt::UserRole).toString());
+	m_save_backports(m_backports);
+	ScanBackports();
 }
