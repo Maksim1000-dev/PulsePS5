@@ -314,8 +314,7 @@ std::vector<uint8_t> MakePackage(const std::vector<uint8_t>& exfat, bool compres
 		Store64(inode + 8, size);
 		Store64(inode + 0x10, logical_size);
 		Store32(inode + 0x60, blocks);
-		const auto pointer_offset = 0x84u + ((flags & 1u) != 0 ? 0x24u : 0u);
-		Store64(inode + pointer_offset, first_block);
+		Store32(inode + 0x84, static_cast<uint32_t>(first_block));
 	};
 	write_signed(2, 0x416D, 0x0C, kBlockSize, kBlockSize, 1, root_block);
 	write_signed(3, 0x816D, 0x0D, pfsc.size(), exfat.size(), payload_blocks, payload_block);

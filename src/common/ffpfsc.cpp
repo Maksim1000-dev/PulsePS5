@@ -1,5 +1,7 @@
 #include "common/archiveReader.h"
 
+#include "common/kraken.h"
+
 #include <zlib.h>
 
 #include <algorithm>
@@ -36,6 +38,11 @@ constexpr uint16_t kExfatDirectoryAttrib  = 0x10;
 constexpr uint8_t  kExfatNoFatChain       = 0x02;
 constexpr uint64_t kMaxPayloadScan        = 0x100000;
 constexpr uint64_t kMaxPfsTailScan        = 4ull * 1024 * 1024;
+constexpr uint64_t kMaxNapsLayout         = 128ull * 1024 * 1024;
+constexpr uint64_t kMaxNapsSpans          = 8ull * 1024 * 1024;
+constexpr uint32_t kNapsBlockSize         = 0x40000;
+constexpr uint32_t kNapsChunkSize         = 0x20000;
+constexpr size_t   kNapsCacheBlocks       = 8;
 constexpr uint32_t kUnsignedInodeSize     = 0xA8;
 constexpr uint32_t kSigned32InodeSize     = 0x2C8;
 constexpr uint32_t kSigned64InodeSize     = 0x310;
@@ -55,9 +62,18 @@ uint32_t Load32(const uint8_t* data) {
 	       (static_cast<uint32_t>(data[2]) << 16u) | (static_cast<uint32_t>(data[3]) << 24u);
 }
 
+uint32_t LoadBe32(const uint8_t* data) {
+	return (static_cast<uint32_t>(data[0]) << 24u) | (static_cast<uint32_t>(data[1]) << 16u) |
+	       (static_cast<uint32_t>(data[2]) << 8u) | static_cast<uint32_t>(data[3]);
+}
+
 uint64_t Load64(const uint8_t* data) {
 	return static_cast<uint64_t>(Load32(data)) |
 	       (static_cast<uint64_t>(Load32(data + 4)) << 32u);
+}
+
+bool IsPfsVersion(uint64_t version) {
+	return version == 1 || version == 2;
 }
 
 bool IsRangeValid(uint64_t offset, uint64_t size, uint64_t limit) {
@@ -113,14 +129,17 @@ struct InodeFormat {
 	uint32_t pointer_size   = 0;
 	bool     signed_inode   = false;
 	bool     wide_block     = false;
+	bool     ppr_direct     = false;
 };
 
 constexpr InodeFormat kUnsignedFormat {
-    kUnsignedInodeSize, 0x64, 0, 4, false, false};
+    kUnsignedInodeSize, 0x64, 0, 4, false, false, false};
 constexpr InodeFormat kSigned32Format {
-    kSigned32InodeSize, kSigned32Header, kSigned32Extra, kSigned32Pointer, true, false};
+    kSigned32InodeSize, kSigned32Header, kSigned32Extra, kSigned32Pointer, true, false, false};
 constexpr InodeFormat kSigned64Format {
-    kSigned64InodeSize, kSigned64Header, kSigned64Extra, kSigned64Pointer, true, true};
+    kSigned64InodeSize, kSigned64Header, kSigned64Extra, kSigned64Pointer, true, true, false};
+constexpr InodeFormat kPprDirectFormat {
+    kUnsignedInodeSize, 0x60, 0, 8, false, true, true};
 
 struct PfsInode {
 	uint16_t mode         = 0;
@@ -129,6 +148,10 @@ struct PfsInode {
 	uint64_t logical_size = 0;
 	uint32_t block_count  = 0;
 	int64_t  first_block  = -1;
+	uint64_t data_offset  = 0;
+	bool     ppr_direct   = false;
+	bool     has_table    = false;
+	std::array<int64_t, 17> blocks {};
 };
 
 struct PfsDirent {
@@ -150,6 +173,354 @@ struct PfsLayout {
 };
 
 using ReadFunction = std::function<bool(uint64_t, size_t, void*)>;
+
+// NAPS ("nwonly") package image: pfs_image.dat is a span stream described by naps_pkg_layout.dat.
+// Spans are decoded lazily; only a small LRU window of decoded 256 KiB spans is kept.
+class NapsImage {
+public:
+	struct Span {
+		uint64_t offset       = 0;
+		uint64_t stored       = 0;
+		uint32_t compressed   = 0;
+		uint32_t uncompressed = 0;
+		uint32_t first        = 0;
+		uint8_t  even         = 0;
+		uint8_t  odd          = 0;
+	};
+
+	bool Init(ReadFunction stored, uint64_t stored_size,
+	          const std::vector<uint8_t>& layout, std::string& error) {
+		m_stored      = std::move(stored);
+		m_stored_size = stored_size;
+		if (layout.size() < 16) {
+			error = "NAPS layout is truncated";
+			return false;
+		}
+		const auto w0 = Load64(layout.data());
+		const auto w1 = Load64(layout.data() + 8);
+		if ((w0 >> 55) != 0 || (w1 >> 48) != 0) {
+			error = "NAPS layout has reserved header bits";
+			return false;
+		}
+		const uint64_t file_count    = (w0 & 0xFFFFFF) + 1;
+		const uint64_t shuffle_count = (w0 >> 28) & 0xF;
+		const uint64_t ublock_count  = (w0 >> 32) & 0x7FFFFF;
+		const uint64_t outer_count   = w1 & 0xFFFFFF;
+		const uint64_t cbi_count     = ((w1 >> 24) & 0xFFFFFF) + 2;
+		if (file_count == 0 || file_count > (1u << 20) || cbi_count > kMaxNapsSpans ||
+		    outer_count > (1ull << 32) || ublock_count > (1u << 26)) {
+			error = "NAPS layout geometry is invalid";
+			return false;
+		}
+		const uint64_t u2c_count = (ublock_count + 8) >> 3;
+		uint64_t       pos       = 16 + outer_count * 8 + shuffle_count * 8;
+		const uint64_t fidx_off  = pos;
+		pos += file_count * 6;
+		const uint64_t u2c_off = pos;
+		pos += u2c_count * 10;
+		pos      = (pos + 7) & ~7ull;
+		const auto cbi_off = pos;
+		pos += cbi_count * 9;
+		if (pos > layout.size() || fidx_off > layout.size() || u2c_off > layout.size() ||
+		    cbi_off > layout.size()) {
+			error = "NAPS layout tables are truncated";
+			return false;
+		}
+
+		const auto fidx = [&](uint64_t i, uint8_t& type) {
+			const auto* p = layout.data() + fidx_off + i * 6;
+			uint64_t    v = 0;
+			for (int k = 0; k < 5; ++k) {
+				v |= static_cast<uint64_t>(p[k]) << (8 * k);
+			}
+			type = p[5];
+			return v;
+		};
+		const auto u2c = [&](uint64_t ublock) -> uint64_t {
+			if (ublock > ublock_count || (ublock >> 3) >= u2c_count) {
+				return cbi_count;
+			}
+			const auto* g    = layout.data() + u2c_off + (ublock >> 3) * 10;
+			const auto  base = static_cast<uint64_t>(g[0]) | (static_cast<uint64_t>(g[1]) << 8) |
+			                  (static_cast<uint64_t>(g[2]) << 16);
+			return (ublock & 7) == 0 ? base : base + g[3 + (ublock & 7) - 1];
+		};
+		struct Cbi {
+			bool     run      = false;
+			bool     terminal = false;
+			uint32_t coff     = 0;
+			uint32_t uoff     = 0;
+			uint32_t clen     = 0;
+			uint8_t  even     = 0;
+			uint8_t  odd      = 0;
+			uint8_t  kde      = 0;
+			uint8_t  shuffle  = 0;
+			uint32_t tweak    = 0;
+			uint32_t coff256k = 0;
+		};
+		const auto cbi = [&](uint64_t i) {
+			Cbi c;
+			if (i >= cbi_count) {
+				return c;
+			}
+			const auto* p  = layout.data() + cbi_off + i * 9;
+			const auto  lo = Load64(p);
+			const auto  hi = p[8];
+			c.run          = ((lo >> 18) & 1) != 0;
+			c.coff         = static_cast<uint32_t>(lo & 0x3FFFF);
+			if (!c.run) {
+				c.terminal = ((lo >> 19) & 1) != 0;
+				c.uoff     = static_cast<uint32_t>((lo >> 20) & 0x3FFFF);
+				c.clen     = static_cast<uint32_t>((lo >> 38) & 0x1FFFF);
+				c.even     = static_cast<uint8_t>((lo >> 55) & 7);
+				c.odd      = static_cast<uint8_t>((lo >> 58) & 7);
+				c.kde      = static_cast<uint8_t>(((lo >> 61) | (static_cast<uint64_t>(hi) << 3)) & 0x3F);
+				c.shuffle  = static_cast<uint8_t>((hi >> 4) & 0xF);
+			} else {
+				c.tweak    = static_cast<uint32_t>((lo >> 20) & 0xFFFFFFF);
+				c.coff256k = static_cast<uint32_t>(((lo >> 50) |
+				                                  (static_cast<uint64_t>(hi) << 14)) &
+				                                 0x3FFFFF);
+			}
+			return c;
+		};
+		const auto resolve = [&](uint64_t uoffset) {
+			const uint64_t ublock = uoffset >> 18;
+			const auto     start  = u2c(ublock);
+			const auto     end    = ublock + 1 <= ublock_count ? u2c(ublock + 1) : cbi_count;
+			const auto     base   = ublock << 18;
+			for (uint64_t i = start; i < end && i < cbi_count; ++i) {
+				const auto e = cbi(i);
+				if (!e.run && !e.terminal && uoffset == base + e.uoff) {
+					return i;
+				}
+			}
+			return cbi_count;
+		};
+
+		struct File {
+			uint64_t offset = 0;
+			uint64_t size   = 0;
+			uint8_t  type   = 0;
+		};
+		std::vector<File> files;
+		files.reserve(static_cast<size_t>(file_count));
+		for (uint64_t i = 0; i + 1 < file_count; ++i) {
+			uint8_t t0 = 0;
+			uint8_t t1 = 0;
+			const auto a = fidx(i, t0);
+			const auto b = fidx(i + 1, t1);
+			if (b < a) {
+				error = "NAPS file boundary moves backwards";
+				return false;
+			}
+			files.push_back({a, b - a, t0});
+		}
+		uint8_t last_type = 0;
+		m_size            = fidx(file_count - 1, last_type);
+		if (m_size == 0) {
+			error = "NAPS image is empty";
+			return false;
+		}
+		m_spans.reserve(static_cast<size_t>(std::min<uint64_t>(cbi_count, kMaxNapsSpans)));
+		bool     have_prev  = false;
+		uint64_t prev_coff  = 0;
+		uint32_t prev_clen  = 0;
+		for (const auto& f: files) {
+			if ((f.type & 0x40) != 0) {
+				if (!have_prev) {
+					error = "NAPS continuation file has no preceding span";
+					return false;
+				}
+				continue;
+			}
+			uint64_t position  = f.offset;
+			uint64_t remaining = f.size;
+			if (remaining == 0) {
+				continue;
+			}
+			auto ci = resolve(position);
+			while (remaining != 0) {
+				if (ci >= cbi_count) {
+					error = "NAPS file has no CblockInfo";
+					return false;
+				}
+				const auto cur = cbi(ci);
+				if (cur.run) {
+					++ci;
+					continue;
+				}
+				if (cur.terminal) {
+					error = "NAPS file reaches the terminal entry early";
+					return false;
+				}
+				const auto nx    = cbi(ci + 1);
+				const auto lnidx = nx.run ? ci + 2 : ci + 1;
+				const auto lnx   = cbi(lnidx);
+				const auto delta = [](uint32_t next, uint32_t prev) {
+					int d = static_cast<int>(next) - static_cast<int>(prev);
+					if (d <= 0) {
+						d += static_cast<int>(kNapsBlockSize);
+					}
+					return d;
+				};
+				const int clen = delta(nx.coff, cur.coff);
+				const int ulen = delta(lnx.uoff, cur.uoff);
+				if (clen <= 0 || ulen <= 0 || ulen > static_cast<int>(kNapsBlockSize) ||
+				    static_cast<uint64_t>(ulen) > remaining) {
+					error = "NAPS span has invalid lengths";
+					return false;
+				}
+				uint64_t coff = 0;
+				if (ci > 0 && cbi(ci - 1).run) {
+					const auto run = cbi(ci - 1);
+					coff           = (static_cast<uint64_t>(run.coff256k) << 18) | cur.coff;
+				} else {
+					if (!have_prev) {
+						error = "first NAPS span has no run base";
+						return false;
+					}
+					coff = prev_coff + prev_clen;
+				}
+				if (cur.kde != 0) {
+					error = "NAPS span uses an unsupported KDE predictor";
+					return false;
+				}
+				if (cur.shuffle != shuffle_count) {
+					error = "NAPS span uses an unsupported byte shuffle";
+					return false;
+				}
+				Span span;
+				span.offset       = position;
+				span.stored       = coff;
+				span.compressed   = static_cast<uint32_t>(clen);
+				span.uncompressed = static_cast<uint32_t>(ulen);
+				span.first        = cur.clen + 1;
+				span.even         = cur.even;
+				span.odd          = cur.odd;
+				m_spans.push_back(span);
+				have_prev  = true;
+				prev_coff  = coff;
+				prev_clen  = static_cast<uint32_t>(clen);
+				position += static_cast<uint64_t>(ulen);
+				remaining -= static_cast<uint64_t>(ulen);
+				++ci;
+			}
+		}
+		std::sort(m_spans.begin(), m_spans.end(),
+		          [](const Span& a, const Span& b) { return a.offset < b.offset; });
+		if (m_spans.empty()) {
+			error = "NAPS image has no spans";
+			return false;
+		}
+		return true;
+	}
+
+	[[nodiscard]] uint64_t Size() const { return m_size; }
+
+	bool Read(uint64_t offset, size_t size, void* data) {
+		if (!IsRangeValid(offset, size, m_size)) {
+			return false;
+		}
+		auto*  out  = static_cast<uint8_t*>(data);
+		size_t done = 0;
+		while (done < size) {
+			const uint64_t pos = offset + done;
+			auto           it  = std::upper_bound(
+			    m_spans.begin(), m_spans.end(), pos,
+			    [](uint64_t value, const Span& span) { return value < span.offset; });
+			if (it == m_spans.begin() ||
+			    pos >= (it - 1)->offset + (it - 1)->uncompressed) {
+				const auto next = it == m_spans.end() ? m_size : it->offset;
+				const auto n = static_cast<size_t>(
+				    std::min<uint64_t>(size - done, next > pos ? next - pos : 0));
+				if (n == 0) {
+					return false;
+				}
+				std::memset(out + done, 0, n);
+				done += n;
+				continue;
+			}
+			const auto index = static_cast<size_t>((it - 1) - m_spans.begin());
+			const auto& span = m_spans[index];
+			const auto  in   = static_cast<size_t>(pos - span.offset);
+			const auto  n = std::min<size_t>(size - done, span.uncompressed - in);
+			const auto* block = GetBlock(index, span);
+			if (block == nullptr) {
+				return false;
+			}
+			std::memcpy(out + done, block + in, n);
+			done += n;
+		}
+		return true;
+	}
+
+private:
+	struct CacheBlock {
+		uint64_t             index = std::numeric_limits<uint64_t>::max();
+		uint64_t             age   = 0;
+		std::vector<uint8_t> data;
+	};
+
+	const uint8_t* GetBlock(size_t index, const Span& span) {
+		for (auto& cache: m_cache) {
+			if (cache.index == index) {
+				cache.age = ++m_age;
+				return cache.data.data();
+			}
+		}
+		auto* slot = &m_cache.front();
+		for (auto& cache: m_cache) {
+			if (cache.index == std::numeric_limits<uint64_t>::max() || cache.age < slot->age) {
+				slot = &cache;
+			}
+		}
+		slot->data.resize(span.uncompressed);
+		slot->index = index;
+		slot->age   = ++m_age;
+
+		const bool complete_hole =
+		    span.odd == 1 && span.compressed == 0x10 && span.uncompressed > 0x10;
+		const bool even_hole = span.odd == 0 && span.compressed == 0x8 &&
+		                       span.uncompressed > 0x8 && span.uncompressed <= kNapsChunkSize;
+		if ((complete_hole || even_hole) && span.first == 8 && span.even == 1) {
+			std::memset(slot->data.data(), 0, slot->data.size());
+			return slot->data.data();
+		}
+		if (span.stored > m_stored_size || span.compressed > m_stored_size - span.stored) {
+			return nullptr;
+		}
+		if (span.compressed == span.uncompressed) {
+			if (!m_stored(span.stored, span.uncompressed, slot->data.data())) {
+				return nullptr;
+			}
+			return slot->data.data();
+		}
+		std::vector<uint8_t> payload(span.compressed);
+		if (!m_stored(span.stored, span.compressed, payload.data())) {
+			return nullptr;
+		}
+		const int flags = ((span.even & 4) != 0 ? 0x02 : 0) |
+		                  ((span.even & 2) != 0 ? 0x01 : 0) |
+		                  ((span.odd & 4) != 0 ? 0x20 : 0) |
+		                  ((span.odd & 2) != 0 ? 0x10 : 0);
+		const int first = span.uncompressed > kNapsChunkSize ? static_cast<int>(span.first) : 0;
+		const auto status = ps5::kraken_decode_block(payload.data(), payload.size(), flags, first,
+		                                             slot->data.data(), slot->data.size());
+		if (status != ps5::KrakenStatus::Success) {
+			slot->index = std::numeric_limits<uint64_t>::max();
+			return nullptr;
+		}
+		return slot->data.data();
+	}
+
+	ReadFunction                   m_stored;
+	uint64_t                       m_stored_size = 0;
+	uint64_t                       m_size        = 0;
+	std::vector<Span>              m_spans;
+	std::array<CacheBlock, kNapsCacheBlocks> m_cache;
+	uint64_t                       m_age = 0;
+};
 
 class PfsArchiveReader final: public ArchiveReader {
 public:
@@ -202,6 +573,13 @@ public:
 		const auto requested = static_cast<size_t>(std::min<uint64_t>(size, node.size - offset));
 		size_t     done      = 0;
 		std::lock_guard lock(m_mutex);
+		if (node.from_virtual) {
+			std::memcpy(data, node.virtual_data.data() + offset, requested);
+			return requested;
+		}
+		if (node.from_cnt) {
+			return ReadHost(node.cnt_offset + offset, requested, data) ? requested : 0;
+		}
 		if (node.from_pfs) {
 			return ReadLogical(node.image_offset + offset, requested, data) ? requested : 0;
 		}
@@ -235,6 +613,10 @@ private:
 		uint64_t              image_offset = 0;
 		bool                  is_file      = false;
 		bool                  from_pfs     = false;
+		bool                  from_cnt     = false;
+		bool                  from_virtual = false;
+		uint64_t              cnt_offset   = 0;
+		std::string           virtual_data;
 		std::vector<uint64_t> children;
 		std::vector<uint32_t> clusters;
 	};
@@ -269,6 +651,9 @@ private:
 	bool ReadLogical(uint64_t offset, size_t size, void* output) {
 		if (!IsRangeValid(offset, size, m_image_size)) {
 			return false;
+		}
+		if (m_naps) {
+			return m_naps->Read(offset, size, output);
 		}
 		if (!m_pfsc) {
 			return ReadHost(m_payload_offset + offset, size, output);
@@ -350,7 +735,11 @@ private:
 			return Fail("archive file is too small");
 		}
 		if (Load32(magic.data()) == kFihMagic) {
-			return ReadPackage();
+			if (!ReadPackage()) {
+				return false;
+			}
+			AddPackageMetadata();
+			return true;
 		}
 		if (Load32(magic.data()) == 0x43534650u) {
 			m_payload_offset = 0;
@@ -393,16 +782,30 @@ private:
 				inode.size         = Load64(record + 8);
 				inode.logical_size = Load64(record + 0x10);
 				inode.block_count  = Load32(record + 0x60);
-				if (format->signed_inode) {
-					const auto pointer_offset =
-					    format->header + ((inode.flags & 1u) != 0 ? format->extra : 0u);
-					if (pointer_offset + (format->wide_block ? 8u : 4u) > stride) {
+				if (format->ppr_direct) {
+					if (0x60u + 8u > stride) {
 						return false;
 					}
+					inode.ppr_direct  = true;
+					inode.data_offset = Load64(record + 0x60);
+					inode.block_count = static_cast<uint32_t>(
+					    (inode.size + layout.block_size - 1) / layout.block_size);
 					inode.first_block =
-					    format->wide_block
-					        ? static_cast<int64_t>(Load64(record + pointer_offset))
-					        : static_cast<int64_t>(Load32(record + pointer_offset));
+					    static_cast<int64_t>(inode.data_offset / layout.block_size);
+				} else if (format->signed_inode) {
+					const uint32_t entry_stride = format->pointer_size;
+					for (uint32_t i = 0; i < 17; ++i) {
+						const uint32_t off = format->header + i * entry_stride;
+						if (off + (format->wide_block ? 8u : 4u) > stride) {
+							break;
+						}
+						inode.blocks[i] =
+						    format->wide_block
+						        ? static_cast<int64_t>(Load64(record + off))
+						        : static_cast<int64_t>(Load32(record + off));
+						inode.has_table = true;
+					}
+					inode.first_block = inode.blocks[0];
 				} else {
 					if (0x64u + 4u > stride) {
 						return false;
@@ -412,11 +815,15 @@ private:
 
 				const auto file_type = inode.mode & 0xF000u;
 				if (file_type == 0x4000u || file_type == 0x8000u) {
+					const bool pointer_ok =
+					    inode.ppr_direct
+					        ? (inode.data_offset <= image_limit &&
+					           inode.size <= image_limit - inode.data_offset)
+					        : (inode.first_block >= 0 &&
+					           static_cast<uint64_t>(inode.first_block) < layout.block_count);
 					if (inode.size >
 					        static_cast<uint64_t>(inode.block_count) * layout.block_size ||
-					    (inode.size != 0 &&
-					     (inode.block_count == 0 || inode.first_block <= 0 ||
-					      static_cast<uint64_t>(inode.first_block) >= layout.block_count))) {
+					    (inode.size != 0 && (inode.block_count == 0 || !pointer_ok))) {
 						inode.mode         = 0;
 						inode.size         = 0;
 						inode.logical_size = 0;
@@ -436,15 +843,17 @@ private:
 		if (inode.size == 0) {
 			return true;
 		}
-		if (inode.size > kMaxExfatDirectory || inode.first_block <= 0 ||
-		    inode.block_count == 0 ||
+		if (inode.size > kMaxExfatDirectory ||
+		    (!inode.ppr_direct && inode.first_block < 0) || inode.block_count == 0 ||
 		    inode.size > static_cast<uint64_t>(inode.block_count) * block_size ||
 		    inode.size > std::numeric_limits<size_t>::max()) {
 			return false;
 		}
 		std::vector<uint8_t> bytes(static_cast<size_t>(inode.size));
-		if (!read(static_cast<uint64_t>(inode.first_block) * block_size, bytes.size(),
-		          bytes.data())) {
+		const auto           base = inode.ppr_direct
+		                                ? inode.data_offset
+		                                : static_cast<uint64_t>(inode.first_block) * block_size;
+		if (!read(base, bytes.size(), bytes.data())) {
 			return false;
 		}
 
@@ -470,6 +879,104 @@ private:
 		return true;
 	}
 
+	bool ReadPfsFile(const PfsLayout& layout, uint32_t inode_id, const ReadFunction& read,
+	                 uint64_t max_size, std::vector<uint8_t>& output, std::string& error) {
+		if (inode_id >= layout.inodes.size()) {
+			error = "NAPS layout inode is out of range";
+			return false;
+		}
+		const auto& inode = layout.inodes[inode_id];
+		if (inode.size == 0 || inode.size > max_size ||
+		    inode.size > std::numeric_limits<size_t>::max()) {
+			error = "NAPS layout file is too large";
+			return false;
+		}
+		output.resize(static_cast<size_t>(inode.size));
+		if (inode.ppr_direct) {
+			if (!read(inode.data_offset, output.size(), output.data())) {
+				error = "cannot read the NAPS layout file";
+				return false;
+			}
+			return true;
+		}
+		if (!inode.has_table || layout.format == nullptr) {
+			if (inode.first_block < 0 ||
+			    !read(static_cast<uint64_t>(inode.first_block) * layout.block_size,
+			          output.size(), output.data())) {
+				error = "cannot read the NAPS layout file";
+				return false;
+			}
+			return true;
+		}
+
+		const uint32_t direct_count = 12;
+		const uint32_t pointer_size = layout.format->pointer_size;
+		const uint32_t entry_stride = pointer_size;
+		const uint32_t pointer_bytes = layout.format->wide_block ? 8u : 4u;
+		const uint64_t per          = layout.block_size / entry_stride;
+		if (per == 0) {
+			error = "invalid PFS indirect block geometry";
+			return false;
+		}
+		const auto pointer_at = [&](const std::vector<uint8_t>& block, uint64_t index) {
+			const auto off = 32 + index * entry_stride;
+			if (off + pointer_bytes > block.size()) {
+				return static_cast<int64_t>(-1);
+			}
+			return pointer_bytes == 8
+			           ? static_cast<int64_t>(Load64(block.data() + off))
+			           : static_cast<int64_t>(Load32(block.data() + off));
+		};
+		const auto block_at = [&](uint64_t logical) -> int64_t {
+			if (logical < direct_count) {
+				return inode.blocks[logical];
+			}
+			const auto rel = logical - direct_count;
+			std::vector<uint8_t> indirect(layout.block_size);
+			if (rel < per) {
+				const auto ib = inode.blocks[direct_count];
+				if (ib <= 0 ||
+				    !read(static_cast<uint64_t>(ib) * layout.block_size, indirect.size(),
+				          indirect.data())) {
+					return -1;
+				}
+				return pointer_at(indirect, rel);
+			}
+			const auto dbl = rel - per;
+			const auto ib2 = inode.blocks[direct_count + 1];
+			if (ib2 <= 0 ||
+			    !read(static_cast<uint64_t>(ib2) * layout.block_size, indirect.size(),
+			          indirect.data())) {
+				return -1;
+			}
+			const auto level1 = pointer_at(indirect, dbl / per);
+			if (level1 <= 0 ||
+			    !read(static_cast<uint64_t>(level1) * layout.block_size, indirect.size(),
+			          indirect.data())) {
+				return -1;
+			}
+			return pointer_at(indirect, dbl % per);
+		};
+
+		const auto block_count = (inode.size + layout.block_size - 1) / layout.block_size;
+		for (uint64_t block = 0; block < block_count; ++block) {
+			const auto physical = block_at(block);
+			if (physical <= 0) {
+				error = "NAPS layout block pointer is invalid";
+				return false;
+			}
+			const auto offset = block * layout.block_size;
+			const auto bytes  = static_cast<size_t>(
+			    std::min<uint64_t>(layout.block_size, inode.size - offset));
+			if (!read(static_cast<uint64_t>(physical) * layout.block_size, bytes,
+			          output.data() + offset)) {
+				error = "cannot read the NAPS layout file";
+				return false;
+			}
+		}
+		return true;
+	}
+
 	bool ParsePfsImage(const ReadFunction& read, uint64_t superblock_offset, uint64_t image_limit,
 	                   bool allow_signed, PfsLayout& result, std::string& error) {
 		std::array<uint8_t, 0x100> header {};
@@ -477,7 +984,8 @@ private:
 			error = "cannot read the PFS superblock";
 			return false;
 		}
-		if (Load64(header.data()) != 2 || Load64(header.data() + 8) != kPfsMagic) {
+		const auto version = Load64(header.data());
+		if ((version != 1 && version != 2) || Load64(header.data() + 8) != kPfsMagic) {
 			error = "invalid PFS superblock";
 			return false;
 		}
@@ -486,19 +994,25 @@ private:
 		const auto block_count  = Load64(header.data() + 0x38);
 		const auto inode_blocks = Load64(header.data() + 0x40);
 		const auto mode         = Load16(header.data() + 0x1C);
+		const auto inode_start  = Load64(header.data() + 0xE8);
+		const bool relocated = (mode & 0x10u) != 0 && inode_start > 0 &&
+		                       block_size != 0 && inode_start <= image_limit / block_size;
 		if (block_size < 0x1000 || block_size > 0x100000 ||
 		    (block_size & (block_size - 1)) != 0 || inode_count == 0 ||
 		    inode_count > kMaxPfsInodes || inode_blocks == 0 ||
 		    block_count < inode_blocks + 1 || superblock_offset > image_limit ||
-		    block_size > image_limit - superblock_offset ||
+		    (!relocated && block_size > image_limit - superblock_offset) ||
 		    block_count > image_limit / block_size) {
 			error = "invalid PFS geometry";
 			return false;
 		}
-		const auto inode_table = superblock_offset + block_size;
+		const auto inode_table =
+		    relocated ? inode_start * block_size : superblock_offset + block_size;
 
 		std::vector<const InodeFormat*> candidates;
-		if (!allow_signed) {
+		if ((mode & 0x10u) != 0) {
+			candidates = {&kPprDirectFormat};
+		} else if (!allow_signed) {
 			candidates.push_back(&kUnsignedFormat);
 		} else if ((mode & 0x4u) != 0) {
 			candidates = {&kSigned32Format, &kSigned64Format, &kUnsignedFormat};
@@ -524,7 +1038,7 @@ private:
 			for (size_t i = 0; i < layout.inodes.size(); ++i) {
 				const auto& inode = layout.inodes[i];
 				if ((inode.mode & 0xF000u) != 0x4000u || inode.size == 0 ||
-				    inode.size > kMaxExfatDirectory || inode.first_block <= 0 ||
+				    inode.size > kMaxExfatDirectory || inode.first_block < 0 ||
 				    inode.block_count == 0) {
 					continue;
 				}
@@ -619,7 +1133,9 @@ private:
 			child.path         = path;
 			child.size         = is_directory ? 0 : child_inode.size;
 			child.image_offset =
-			    static_cast<uint64_t>(child_inode.first_block) * layout.block_size;
+			    child_inode.ppr_direct
+			        ? child_inode.data_offset
+			        : static_cast<uint64_t>(child_inode.first_block) * layout.block_size;
 			child.is_file      = !is_directory;
 			child.from_pfs     = true;
 			const auto child_id = static_cast<uint64_t>(m_nodes.size());
@@ -641,7 +1157,7 @@ private:
 			return Fail("invalid package payload inode");
 		}
 		const auto& inode = layout.inodes[inode_id];
-		if (inode.size == 0 || inode.first_block <= 0 || inode.block_count == 0) {
+		if (inode.size == 0 || inode.first_block < 0 || inode.block_count == 0) {
 			return Fail("package payload is empty");
 		}
 		m_payload_offset = pfs_base +
@@ -650,6 +1166,150 @@ private:
 		m_image_size   = inode.logical_size != 0 ? inode.logical_size : inode.size;
 		if (!IsRangeValid(m_payload_offset, m_payload_size, m_file.Size())) {
 			return Fail("package payload is outside the file");
+		}
+		return true;
+	}
+
+	void AddPackageMetadata() {
+		std::array<uint8_t, 0x100> fih {};
+		if (!ReadHost(0, fih.size(), fih.data()) || Load32(fih.data()) != kFihMagic) {
+			return;
+		}
+		const auto cnt_off = Load64(fih.data() + 0x58);
+		if (cnt_off == 0 || cnt_off + 0x5A0 > m_file.Size()) {
+			return;
+		}
+		std::array<uint8_t, 0x5A0> header {};
+		if (!ReadHost(cnt_off, header.size(), header.data()) ||
+		    std::memcmp(header.data(), "\x7F" "CNT", 4) != 0) {
+			return;
+		}
+		const auto count     = LoadBe32(header.data() + 0x10);
+		const auto table_off = LoadBe32(header.data() + 0x18);
+		if (count == 0 || count > 100000 ||
+		    cnt_off + table_off + static_cast<uint64_t>(count) * 32 > m_file.Size()) {
+			return;
+		}
+		std::vector<uint8_t> table(static_cast<size_t>(count) * 32);
+		if (!ReadHost(cnt_off + table_off, table.size(), table.data())) {
+			return;
+		}
+		bool     have_icon = false;
+		uint64_t icon_off  = 0;
+		uint64_t icon_size = 0;
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto* p = table.data() + static_cast<size_t>(i) * 32;
+			if (LoadBe32(p) != 0x1200 || (LoadBe32(p + 8) & 0x80000000u) != 0) {
+				continue;
+			}
+			const auto off = LoadBe32(p + 16);
+			const auto size = LoadBe32(p + 20);
+			if (off != 0 && size != 0 && cnt_off + off + size <= m_file.Size()) {
+				have_icon = true;
+				icon_off  = cnt_off + off;
+				icon_size = size;
+			}
+		}
+
+		uint64_t sys_id = 0;
+		const auto sys_it = m_paths.find("sce_sys");
+		if (sys_it == m_paths.end()) {
+			Node dir;
+			dir.name    = "sce_sys";
+			dir.path    = "sce_sys";
+			dir.is_file = false;
+			sys_id     = m_nodes.size();
+			m_nodes.push_back(std::move(dir));
+			m_paths.emplace("sce_sys", sys_id);
+			m_nodes[0].children.push_back(sys_id);
+		} else {
+			sys_id = sys_it->second;
+		}
+
+		const auto add_node = [&](Node node) {
+			const auto id = m_nodes.size();
+			m_paths.emplace(node.path, id);
+			m_nodes[sys_id].children.push_back(id);
+			m_nodes.push_back(std::move(node));
+		};
+		if (have_icon && !m_paths.contains("sce_sys/icon0.png")) {
+			Node icon;
+			icon.name       = "icon0.png";
+			icon.path       = "sce_sys/icon0.png";
+			icon.size       = icon_size;
+			icon.is_file    = true;
+			icon.from_cnt   = true;
+			icon.cnt_offset = icon_off;
+			add_node(std::move(icon));
+		}
+
+		char content_id[0x31] = {};
+		std::memcpy(content_id, header.data() + 0x40, 0x30);
+		std::string cid(content_id);
+		std::string title_id;
+		if (cid.size() >= 16 && cid[6] == '-' && cid[16] == '_') {
+			title_id = cid.substr(7, 9);
+		}
+		auto escape = [](const std::string& value) {
+			std::string out;
+			for (const auto ch: value) {
+				if (ch == '"' || ch == '\\') {
+					out.push_back('\\');
+				}
+				out.push_back(ch);
+			}
+			return out;
+		};
+		std::string json = "{\"contentId\":\"" + escape(cid) + "\"";
+		if (!title_id.empty()) {
+			json += ",\"titleId\":\"" + escape(title_id) + "\"";
+		}
+		json += "}";
+		if (!m_paths.contains("sce_sys/param.json")) {
+			Node param;
+			param.name         = "param.json";
+			param.path         = "sce_sys/param.json";
+			param.size         = json.size();
+			param.is_file      = true;
+			param.from_virtual = true;
+			param.virtual_data = std::move(json);
+			add_node(std::move(param));
+		}
+	}
+
+	bool TryReadNaps(const PfsLayout& layout, const PfsDirent* layout_file, uint64_t pfs_base,
+	                 const ReadFunction& read) {
+		if (layout_file == nullptr || m_payload_size < 0x30) {
+			return false;
+		}
+		std::array<uint8_t, 0x30> header {};
+		if (!ReadHost(m_payload_offset, header.size(), header.data())) {
+			return false;
+		}
+		if (Load32(header.data()) == 0x43534650u ||
+		    (IsPfsVersion(Load64(header.data())) && Load64(header.data() + 8) == kPfsMagic) ||
+		    std::memcmp(header.data() + 3, "EXFAT   ", 8) == 0) {
+			return false;
+		}
+		std::vector<uint8_t> layout_bytes;
+		std::string          error;
+		if (!ReadPfsFile(layout, layout_file->inode, read, kMaxNapsLayout, layout_bytes, error)) {
+			return false;
+		}
+		auto naps = std::make_unique<NapsImage>();
+		if (!naps->Init(
+		        [this](uint64_t offset, size_t size, void* data) {
+			        return ReadHost(m_payload_offset + offset, size, data);
+		        },
+		        m_payload_size, layout_bytes, error)) {
+			return false;
+		}
+		m_naps       = std::move(naps);
+		m_image_size = m_naps->Size();
+		if (!ReadInnerPfs()) {
+			m_naps.reset();
+			m_image_size = m_payload_size;
+			return false;
 		}
 		return true;
 	}
@@ -694,15 +1354,22 @@ private:
 		}
 
 		const PfsDirent* payload = nullptr;
+		const PfsDirent* layout_file = nullptr;
 		for (const auto& entry: layout.root_entries) {
-			if (entry.type == 2 && FoldAscii(entry.name) == "pfs_image.dat") {
+			const auto folded_name = FoldAscii(entry.name);
+			if (entry.type == 2 && folded_name == "pfs_image.dat") {
 				payload = &entry;
-				break;
+			}
+			if (entry.type == 2 && folded_name == "naps_pkg_layout.dat") {
+				layout_file = &entry;
 			}
 		}
 		if (payload != nullptr) {
 			if (!SetPayloadFromInode(layout, payload->inode, pfs_base)) {
 				return false;
+			}
+			if (TryReadNaps(layout, layout_file, pfs_base, read)) {
+				return true;
 			}
 			return ReadPayload();
 		}
@@ -722,6 +1389,7 @@ private:
 			}
 			const PfsDirent* file         = nullptr;
 			const PfsDirent* payload_file = nullptr;
+			const PfsDirent* layout_file  = nullptr;
 			bool             single_file  = true;
 			bool             game_tree    = false;
 			for (const auto& entry: entries) {
@@ -740,6 +1408,9 @@ private:
 				if (folded_name == "pfs_image.dat") {
 					payload_file = &entry;
 				}
+				if (folded_name == "naps_pkg_layout.dat") {
+					layout_file = &entry;
+				}
 				if (file != nullptr) {
 					single_file = false;
 				} else {
@@ -749,6 +1420,9 @@ private:
 			if (!game_tree && payload_file != nullptr) {
 				if (!SetPayloadFromInode(layout, payload_file->inode, pfs_base)) {
 					return false;
+				}
+				if (TryReadNaps(layout, layout_file, pfs_base, read)) {
+					return true;
 				}
 				return ReadPayload();
 			}
@@ -883,7 +1557,7 @@ private:
 			}
 			return ReadImage();
 		}
-		if (probe >= 0x10 && Load64(header.data()) == 2 &&
+		if (probe >= 0x10 && IsPfsVersion(Load64(header.data())) &&
 		    Load64(header.data() + 8) == kPfsMagic) {
 			return ReadInnerPfs();
 		}
@@ -905,7 +1579,7 @@ private:
 				}
 				return ReadImage();
 			}
-			if (Load64(scan.data() + i) == 2 &&
+			if (IsPfsVersion(Load64(scan.data() + i)) &&
 			    Load64(scan.data() + i + 8) == kPfsMagic) {
 				m_payload_offset += i;
 				m_payload_size -= i;
@@ -929,7 +1603,8 @@ private:
 		if (!ReadLogical(0, header.size(), header.data())) {
 			return Fail("cannot read the package image");
 		}
-		if (Load64(header.data()) == 2 && Load64(header.data() + 8) == kPfsMagic) {
+		if (IsPfsVersion(Load64(header.data())) &&
+		    Load64(header.data() + 8) == kPfsMagic) {
 			return ReadInnerPfs();
 		}
 		if (std::memcmp(header.data() + 3, "EXFAT   ", 8) == 0) {
@@ -990,7 +1665,7 @@ private:
 	}
 
 	bool ReadInnerPfs() {
-		if (m_image_size == 0 || (!m_pfsc && m_image_size > m_payload_size)) {
+		if (m_image_size == 0 || (!m_pfsc && !m_naps && m_image_size > m_payload_size)) {
 			m_image_size = m_payload_size;
 		}
 		const auto read = [this](uint64_t offset, size_t size, void* data) {
@@ -1006,7 +1681,7 @@ private:
 			bool                 found = false;
 			if (ReadLogical(tail_offset, tail.size(), tail.data())) {
 				for (size_t i = 0; i + 0x10 <= tail.size(); ++i) {
-					if (Load64(tail.data() + i) != 2 ||
+					if (!IsPfsVersion(Load64(tail.data() + i)) ||
 					    Load64(tail.data() + i + 8) != kPfsMagic) {
 						continue;
 					}
@@ -1296,6 +1971,7 @@ private:
 	uint64_t    m_payload_size   = 0;
 	uint64_t    m_image_size     = 0;
 	bool        m_pfsc           = false;
+	std::unique_ptr<NapsImage> m_naps;
 	std::vector<uint64_t> m_block_offsets;
 	std::vector<uint8_t>  m_compressed = std::vector<uint8_t>(kPfscBlockSize);
 	std::array<PfscCacheBlock, 4> m_cache {};

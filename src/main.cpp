@@ -27,6 +27,7 @@ static void PrintUsage() {
 	::printf("  --game <dir|elf|zar|ffpfsc|pkg|fpkg>\n");
 	::printf("                                       Game directory, ELF, ZArchive, FFPFSC image,\n");
 	::printf("                                       or decrypted PS5 package.\n");
+	::printf("  --pkg-info <pkg>                     Print package metadata and contents, then exit.\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
 	::printf(
@@ -490,6 +491,39 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
 }
 
+static bool PrintPackageInfo(const std::string& value) {
+	const auto path = Common::PathFromUtf8(Common::FixFilenameSlash(value));
+	std::string error;
+	const auto  reader = Common::OpenArchive(path, &error);
+	if (!reader) {
+		::printf("Cannot open package %s: %s\n", value.c_str(), error.c_str());
+		return false;
+	}
+	::printf("Package: %s\n", value.c_str());
+	const auto entries = reader->List("");
+	::printf("Root entries: %zu\n", entries.size());
+	for (const auto& entry: entries) {
+		::printf("  %s %s\n", entry.is_file ? "F" : "D", entry.name.c_str());
+	}
+	for (const char* name: {"sce_sys/param.json", "sce_sys/icon0.png", "eboot.bin"}) {
+		const auto entry = reader->Find(name);
+		if (!entry) {
+			::printf("%s: missing\n", name);
+			continue;
+		}
+		::printf("%s: %llu bytes%s\n", name, static_cast<unsigned long long>(entry->size),
+		         entry->is_file ? "" : " (directory)");
+		if (entry->is_file && std::string_view(name) == "sce_sys/param.json") {
+			std::vector<char> data(
+			    static_cast<size_t>(std::min<uint64_t>(entry->size, 512)));
+			const auto read =
+			    reader->Read(entry->id, 0, static_cast<uint32_t>(data.size()), data.data());
+			::printf("  %.*s\n", static_cast<int>(read), data.data());
+		}
+	}
+	return true;
+}
+
 static int Main(int argc, char* argv[]) {
 	InitializeThreads();
 
@@ -499,6 +533,16 @@ static int Main(int argc, char* argv[]) {
 	if (argc < 2) {
 		PrintUsage();
 		return 0;
+	}
+
+	for (int index = 1; index < argc; ++index) {
+		if (std::string_view(argv[index]) == "--pkg-info") {
+			if (index + 1 >= argc) {
+				::printf("missing value for --pkg-info\n");
+				return 1;
+			}
+			return PrintPackageInfo(argv[index + 1]) ? 0 : 1;
+		}
 	}
 
 	if (!ParseArgs(argc, argv, options, show_help)) {
