@@ -1028,6 +1028,35 @@ private:
 		m_program.srt_plan_complete = true;
 	}
 
+	// Sampler words 0..2 are mode/filter/address fields. A value that the SRT walker cannot
+	// evaluate still has a meaningful zero default, unlike an image or buffer base address.
+	// Keep this limited to real shaders (tests leave the hash at zero) and to the words that
+	// have a safe zero encoding; word 3 keeps its existing targeted fallback.
+	bool ApplySamplerWordFallback(DescriptorSource& descriptor, uint32_t pc,
+	                              uint32_t& bad_dword) const {
+		if (m_program.shader_hash == 0u || bad_dword >= 3u ||
+		    bad_dword >= descriptor.dword_count) {
+			return false;
+		}
+		auto candidate = descriptor;
+		candidate.dwords[bad_dword] = Value(0u);
+		uint32_t candidate_bad = 0;
+		if (!ValidateSource(candidate, candidate_bad)) {
+			return false;
+		}
+		const auto* previous = descriptor.dwords[bad_dword].Resolve().TryInstruction();
+		std::printf("Warning: shader 0x%016llx stage=%s pc=0x%08x sampler dword %u (%s) is not "
+		            "host-readable; using 0\n",
+		            static_cast<unsigned long long>(m_program.shader_hash),
+		            std::string(StageName(m_program.stage)).c_str(), pc, bad_dword,
+		            previous != nullptr
+		                ? std::string(ValueOpcodeName(previous->GetOpcode())).c_str()
+		                : "constant");
+		descriptor = candidate;
+		bad_dword = 0;
+		return true;
+	}
+
 	bool ValidateSource(const DescriptorSource& descriptor, uint32_t& bad_dword) const {
 		for (uint32_t i = 0; i < descriptor.dword_count; i++) {
 			bad_dword = i;
@@ -4080,7 +4109,10 @@ private:
 		MakeSource(*handle, width, sampler, sample_adjust, base_reg, descriptor, pc);
 		uint32_t bad_dword = 0;
 		if (!ValidateSource(descriptor, bad_dword)) {
-			if (expected == ValueOpcode::GetSamplerResource && bad_dword == 3u &&
+			if (expected == ValueOpcode::GetSamplerResource &&
+			    ApplySamplerWordFallback(descriptor, pc, bad_dword)) {
+				// The fallback replaced an unsupported runtime word with a safe sampler value.
+			} else if (expected == ValueOpcode::GetSamplerResource && bad_dword == 3u &&
 			    m_program.shader_hash == Gta5SamplerFallbackHash &&
 			    m_program.stage == ShaderType::Pixel && pc == Gta5SamplerFallbackPc) {
 				std::printf("Warning: applying GTA5 sampler fallback: hash=0x%016llx "

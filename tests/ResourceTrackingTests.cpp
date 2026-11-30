@@ -5799,6 +5799,31 @@ void TestGta5SamplerDword3Fallback() {
         "GTA5 sampler fallback did not replace invalid dword 3");
 }
 
+void TestSamplerWordFallback() {
+  Fixture fixture(ShaderType::Pixel);
+  fixture.program.shader_hash = 0x123456789abcdef0ull;
+  const auto invalid = fixture.Emit(ValueOpcode::UndefU32);
+  const auto image = fixture.Image(
+      {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u)},
+      0x200u);
+  const auto sampler = fixture.Sampler(
+      {invalid, Value(0u), Value(0u), Value(0u)}, 0x200u);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Image;
+  memory.image_dimension = Decoder::ImageDimension::Dim2D;
+  fixture.Emit(ValueOpcode::ImageSampleRaw,
+               {image, sampler, fixture.ImageAddress(), Value(true)},
+               fixture.AddMemory(memory, 0x200u));
+
+  fixture.PlanAndTrack();
+  Check(fixture.program.info.samplers.size() == 1u,
+        "sampler word fallback did not retain the sampler");
+  const auto source = fixture.program.info.samplers[0].source;
+  Check(fixture.program.descriptor_sources[source].dwords[0].Resolve() == Value(0u),
+        "sampler word fallback did not replace an unsupported runtime word");
+}
+
 void TestFmaskLoadSpecialization() {
   namespace Prospero = Libs::Graphics::Prospero;
   Fixture fixture;
@@ -9408,6 +9433,7 @@ int main() {
     Run("independent image/sampler pairs", TestIndependentImageSamplerPairs);
     Run("SampleAdjust sampler scratch", TestSampleAdjustSamplerScratch);
     Run("GTA5 sampler dword 3 fallback", TestGta5SamplerDword3Fallback);
+    Run("sampler word fallback", TestSamplerWordFallback);
     Run("FMASK load specialization", TestFmaskLoadSpecialization);
     Run("folded image operation memory", TestFoldedImageOperationMemory);
     Run("gather LOD sampler validation", TestGatherLodSamplerValidation);
