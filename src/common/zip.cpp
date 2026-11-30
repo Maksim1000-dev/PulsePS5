@@ -100,8 +100,8 @@ bool ExtractEntry(File& archive, uint64_t archive_size, uint64_t data_offset, ui
 	bool  ok         = true;
 
 	if (method == 0) {
-		std::array<uint8_t, kCopyChunk> buffer {};
-		uint64_t                        done = 0;
+		std::vector<uint8_t> buffer(kCopyChunk);
+		uint64_t             done = 0;
 		while (done < compressed_size) {
 			const auto step =
 			    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), compressed_size - done));
@@ -128,9 +128,9 @@ bool ExtractEntry(File& archive, uint64_t archive_size, uint64_t data_offset, ui
 			return Fail(error, "cannot initialize the zip decompressor");
 		}
 
-		std::array<uint8_t, kCopyChunk> in {};
-		std::array<uint8_t, kCopyChunk> buffer {};
-		uint64_t                        consumed = 0;
+		std::vector<uint8_t> in(kCopyChunk);
+		std::vector<uint8_t> buffer(kCopyChunk);
+		uint64_t             consumed = 0;
 		uint64_t                        produced = 0;
 		int                             status   = Z_OK;
 
