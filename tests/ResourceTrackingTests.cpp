@@ -7036,7 +7036,12 @@ void TestGpuSelectedFormattedVectorFallback() {
     const auto flags = f.AddMemory({.kind = ResourceKind::Buffer,
         .data_dwords = components, .data_bits = 32u, .component_count = components,
         .formatted = true, .idxen = true}, 0x2f8u);
-    f.Emit(opcode, {handle, Value(0u), Value(0u), Value(0u), Value(true)}, flags);
+    const auto loaded = f.Emit(opcode,
+        {handle, Value(0u), Value(0u), Value(0u), Value(true)}, flags);
+    const auto extract = components == 2u ? ValueOpcode::CompositeExtractU32x2
+                        : components == 3u ? ValueOpcode::CompositeExtractU32x3
+                                           : ValueOpcode::CompositeExtractU32x4;
+    f.Emit(ValueOpcode::ReferenceU32, {f.Emit(extract, {loaded, Value(0u)})});
     f.PlanAndTrack();
     Check(f.program.memory_info[flags.index].kind == ResourceKind::IndirectBuffer,
           "formatted GPU-selected vector load did not become an indirect buffer");
