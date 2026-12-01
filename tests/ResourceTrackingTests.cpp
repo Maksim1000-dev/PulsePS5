@@ -5760,13 +5760,11 @@ void TestSampleAdjustSamplerScratch() {
                 "ordinary sampling accepted SampleAdjust reserved scratch");
   CheckRejected(Decoder::ImageSampleFlagAdjust, 30u, 0u, 0x200,
                 "SampleAdjust canonicalization discarded border-mode bits");
-  CheckRejected(0u, 12u, 0x5298508a1c4defe7ull, 0x200,
-                "sampler word 3 workaround escaped its target instruction");
 }
 
-void TestSamplerDword3Fallback() {
-  constexpr uint64_t shader_hash = 0x5298508a1c4defe7ull;
-  constexpr uint32_t sample_pc = 0xc8u;
+void TestSamplerDword0And3Fallback() {
+  constexpr uint64_t shader_hash = 0x1111222233334444ull;
+  constexpr uint32_t sample_pc = 0x318u;
   Fixture fixture(ShaderType::Pixel);
   fixture.program.shader_hash = shader_hash;
   const auto active = fixture.Emit(
@@ -5782,7 +5780,8 @@ void TestSamplerDword3Fallback() {
        Value(0u), Value(0u)},
       sample_pc);
   const auto sampler = fixture.Sampler(
-      {fixture.UserData(0), fixture.UserData(1), fixture.UserData(2), word3},
+      {fixture.Emit(ValueOpcode::UndefU32), fixture.UserData(1),
+       fixture.UserData(2), word3},
       sample_pc);
   MemoryInfo memory;
   memory.kind = ResourceKind::Image;
@@ -5793,8 +5792,10 @@ void TestSamplerDword3Fallback() {
 
   fixture.PlanAndTrack();
   Check(fixture.program.info.samplers.size() == 1u,
-        "sampler dword 3 fallback did not retain the sampler");
+        "sampler dword fallback did not retain the sampler");
   const auto source = fixture.program.info.samplers[0].source;
+  Check(fixture.program.descriptor_sources[source].dwords[0].Resolve() == Value(0u),
+        "sampler dword 0 fallback did not replace invalid dword 0");
   Check(fixture.program.descriptor_sources[source].dwords[3].Resolve() == Value(0u),
         "sampler dword 3 fallback did not replace invalid dword 3");
 }
@@ -9511,7 +9512,7 @@ int main() {
     Run("images and samplers", TestImagesSamplersAndAliases);
     Run("independent image/sampler pairs", TestIndependentImageSamplerPairs);
     Run("SampleAdjust sampler scratch", TestSampleAdjustSamplerScratch);
-    Run("sampler dword 3 fallback", TestSamplerDword3Fallback);
+    Run("sampler dword 0 and 3 fallback", TestSamplerDword0And3Fallback);
     Run("sampler word fallback", TestSamplerWordFallback);
     Run("multiple sampler word fallback", TestSamplerMultipleWordFallback);
     Run("image address fallback", TestImageAddressFallback);

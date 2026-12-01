@@ -27,8 +27,6 @@ namespace {
 
 constexpr uint32_t SamplerBorderClampMask    = (1u << 2u) | (1u << 5u) | (1u << 8u);
 constexpr uint32_t SamplerDword3ReservedMask = 0x3ffff000u;
-constexpr uint64_t SamplerWord3FallbackHash  = 0x5298508a1c4defe7ull;
-constexpr uint32_t SamplerWord3FallbackPc    = 0xc8u;
 
 // value and every value reaching it through Phi arms, each once, in depth-first order.
 std::vector<Value> PhiWeb(Value value) {
@@ -1028,26 +1026,22 @@ private:
 		m_program.srt_plan_complete = true;
 	}
 
-	// Sampler words 0..2 are mode/filter/address fields, and zero is a valid default for every
-	// one of them. A shader can have several words the SRT walker cannot evaluate; replace each
-	// one and revalidate until the descriptor is clean, so the first replacement does not hide
-	// the next invalid word. Word 3 carries reserved bits and keeps its targeted workaround.
-	// Keep this limited to real shaders (tests leave the hash at zero), where aborting the
-	// emulator is worse than sampling with a zeroed field.
+	// Sampler words 0..3 are mode/filter/address/border fields, and zero is a valid default
+	// for every one of them. A shader can have several words the SRT walker cannot evaluate;
+	// replace each one and revalidate until the descriptor is clean, so the first replacement
+	// does not hide the next invalid word. Keep this limited to real shaders (tests leave the
+	// hash at zero), where aborting the emulator is worse than sampling with a zeroed field.
 	bool ApplySamplerWordFallback(DescriptorSource& descriptor, uint32_t pc) const {
 		if (m_program.shader_hash == 0u) {
 			return false;
 		}
-		const bool word3_workaround = m_program.shader_hash == SamplerWord3FallbackHash &&
-		                              m_program.stage == ShaderType::Pixel &&
-		                              pc == SamplerWord3FallbackPc;
 		auto                       candidate = descriptor;
 		std::array<bool, 4>        replaced {};
 		std::array<const Inst*, 4> previous {};
 		uint32_t                   bad_dword = 0;
 		while (!ValidateSource(candidate, bad_dword)) {
 			if (bad_dword >= candidate.dword_count || bad_dword >= replaced.size() ||
-			    replaced[bad_dword] || (bad_dword == 3u && !word3_workaround)) {
+			    replaced[bad_dword]) {
 				return false;
 			}
 			replaced[bad_dword] = true;
