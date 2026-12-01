@@ -121,7 +121,7 @@ UpdateDialog::UpdateDialog(const UpdateRelease::Info& release, const QString& cu
 	const auto size = FormatSize(release.size);
 	if (!size.isEmpty()) {
 		if (!details.isEmpty()) {
-			details += QStringLiteral(" · ");
+			details += QStringLiteral(" | ");
 		}
 		details += size;
 	}
