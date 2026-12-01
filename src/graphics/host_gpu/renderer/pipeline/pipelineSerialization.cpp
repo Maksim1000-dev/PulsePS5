@@ -8,6 +8,7 @@
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
@@ -154,10 +155,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
 		bytes.resize(read);
 	}
-	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
-	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
-	    Common::ParallelThreads()));
+	const auto compile_threads = Common::CompileThreads();
+	if (compile_threads > 1) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: multi-compile uses {} of {} threads for {} ({:.1f} MB)\n",
+		    compile_threads, Common::HardwareThreads(), Common::PathToString(path),
+		    static_cast<double>(bytes.size()) / 1'000'000.0));
+	} else {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: multi-compile disabled (fewer than 4 logical processors); using one "
+		    "thread for {} ({:.1f} MB)\n",
+		    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0));
+	}
 	auto       records = std::span<const uint8_t>(bytes);
 	const bool reusable =
 	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
@@ -185,7 +194,34 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 			});
 		}
 	}
-	Common::ParallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+	const auto compile_start = std::chrono::steady_clock::now();
+	std::atomic_size_t completed_jobs = 0;
+	std::atomic_int    last_percent   = -1;
+	const auto         report_progress = [&](size_t done) {
+		if (jobs.size() < 8u) {
+			return;
+		}
+		const int percent = static_cast<int>(done * 100u / jobs.size());
+		int       previous = last_percent.load(std::memory_order_relaxed);
+		while (previous < 100 && percent >= previous + 10) {
+			if (last_percent.compare_exchange_weak(previous, percent,
+			                                       std::memory_order_relaxed)) {
+				const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+				                         std::chrono::steady_clock::now() - compile_start)
+				                         .count();
+				const auto remaining = percent > 0 ? elapsed * (100 - percent) / percent : 0;
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "Shader cache: multi-compile {}% ({}/{}), {} s elapsed, about {} s "
+				    "remaining\n",
+				    percent, done, jobs.size(), elapsed, remaining));
+				break;
+			}
+		}
+	};
+	Common::ParallelFor(jobs.size(), compile_threads, [&](size_t i) {
+		jobs[i]();
+		report_progress(completed_jobs.fetch_add(1, std::memory_order_relaxed) + 1);
+	});
 	// A key with a stage missing from the store keeps no pipeline.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });

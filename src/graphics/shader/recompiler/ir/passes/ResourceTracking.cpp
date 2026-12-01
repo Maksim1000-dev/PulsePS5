@@ -27,8 +27,8 @@ namespace {
 
 constexpr uint32_t SamplerBorderClampMask    = (1u << 2u) | (1u << 5u) | (1u << 8u);
 constexpr uint32_t SamplerDword3ReservedMask = 0x3ffff000u;
-constexpr uint64_t Gta5SamplerFallbackHash   = 0x5298508a1c4defe7ull;
-constexpr uint32_t Gta5SamplerFallbackPc     = 0xc8u;
+constexpr uint64_t SamplerWord3FallbackHash  = 0x5298508a1c4defe7ull;
+constexpr uint32_t SamplerWord3FallbackPc    = 0xc8u;
 
 // value and every value reaching it through Phi arms, each once, in depth-first order.
 std::vector<Value> PhiWeb(Value value) {
@@ -1028,32 +1028,74 @@ private:
 		m_program.srt_plan_complete = true;
 	}
 
-	// Sampler words 0..2 are mode/filter/address fields. A value that the SRT walker cannot
-	// evaluate still has a meaningful zero default, unlike an image or buffer base address.
-	// Keep this limited to real shaders (tests leave the hash at zero) and to the words that
-	// have a safe zero encoding; word 3 keeps its existing targeted fallback.
-	bool ApplySamplerWordFallback(DescriptorSource& descriptor, uint32_t pc,
-	                              uint32_t& bad_dword) const {
-		if (m_program.shader_hash == 0u || bad_dword >= 3u ||
-		    bad_dword >= descriptor.dword_count) {
+	// Sampler words 0..2 are mode/filter/address fields, and zero is a valid default for every
+	// one of them. A shader can have several words the SRT walker cannot evaluate; replace each
+	// one and revalidate until the descriptor is clean, so the first replacement does not hide
+	// the next invalid word. Word 3 carries reserved bits and keeps its targeted workaround.
+	// Keep this limited to real shaders (tests leave the hash at zero), where aborting the
+	// emulator is worse than sampling with a zeroed field.
+	bool ApplySamplerWordFallback(DescriptorSource& descriptor, uint32_t pc) const {
+		if (m_program.shader_hash == 0u) {
+			return false;
+		}
+		const bool word3_workaround = m_program.shader_hash == SamplerWord3FallbackHash &&
+		                              m_program.stage == ShaderType::Pixel &&
+		                              pc == SamplerWord3FallbackPc;
+		auto                       candidate = descriptor;
+		std::array<bool, 4>        replaced {};
+		std::array<const Inst*, 4> previous {};
+		uint32_t                   bad_dword = 0;
+		while (!ValidateSource(candidate, bad_dword)) {
+			if (bad_dword >= candidate.dword_count || bad_dword >= replaced.size() ||
+			    replaced[bad_dword] || (bad_dword == 3u && !word3_workaround)) {
+				return false;
+			}
+			replaced[bad_dword] = true;
+			previous[bad_dword] = candidate.dwords[bad_dword].Resolve().TryInstruction();
+			candidate.dwords[bad_dword] = Value(0u);
+		}
+		for (uint32_t word = 0; word < candidate.dword_count; ++word) {
+			if (!replaced[word]) {
+				continue;
+			}
+			std::printf(
+			    "Warning: shader 0x%016llx stage=%s pc=0x%08x sampler dword %u (%s) is not "
+			    "host-readable; using 0\n",
+			    static_cast<unsigned long long>(m_program.shader_hash),
+			    std::string(StageName(m_program.stage)).c_str(), pc, word,
+			    previous[word] != nullptr
+			        ? std::string(ValueOpcodeName(previous[word]->GetOpcode())).c_str()
+			        : "constant");
+		}
+		descriptor = candidate;
+		return true;
+	}
+
+	// An image base address is split across words 0 and 1. Clearing both makes the descriptor
+	// null, which the renderer already binds as an empty image, so an unevaluable address need
+	// not abort the emulator. Words that describe the format, dimensions or metadata stay
+	// untouched: a zeroed format could hide a real shader bug behind a different image.
+	bool ApplyImageAddressFallback(DescriptorSource& descriptor, uint32_t pc,
+	                               uint32_t bad_dword) const {
+		if (m_program.shader_hash == 0u || descriptor.dword_count < 2u || bad_dword >= 2u) {
 			return false;
 		}
 		auto candidate = descriptor;
-		candidate.dwords[bad_dword] = Value(0u);
+		candidate.dwords[0] = Value(0u);
+		candidate.dwords[1] = Value(0u);
 		uint32_t candidate_bad = 0;
 		if (!ValidateSource(candidate, candidate_bad)) {
 			return false;
 		}
 		const auto* previous = descriptor.dwords[bad_dword].Resolve().TryInstruction();
-		std::printf("Warning: shader 0x%016llx stage=%s pc=0x%08x sampler dword %u (%s) is not "
-		            "host-readable; using 0\n",
+		std::printf("Warning: shader 0x%016llx stage=%s pc=0x%08x image base dword %u (%s) is "
+		            "not host-readable; using a null image\n",
 		            static_cast<unsigned long long>(m_program.shader_hash),
 		            std::string(StageName(m_program.stage)).c_str(), pc, bad_dword,
 		            previous != nullptr
 		                ? std::string(ValueOpcodeName(previous->GetOpcode())).c_str()
 		                : "constant");
 		descriptor = candidate;
-		bad_dword = 0;
 		return true;
 	}
 
@@ -4110,19 +4152,11 @@ private:
 		uint32_t bad_dword = 0;
 		if (!ValidateSource(descriptor, bad_dword)) {
 			if (expected == ValueOpcode::GetSamplerResource &&
-			    ApplySamplerWordFallback(descriptor, pc, bad_dword)) {
-				// The fallback replaced an unsupported runtime word with a safe sampler value.
-			} else if (expected == ValueOpcode::GetSamplerResource && bad_dword == 3u &&
-			    m_program.shader_hash == Gta5SamplerFallbackHash &&
-			    m_program.stage == ShaderType::Pixel && pc == Gta5SamplerFallbackPc) {
-				std::printf("Warning: applying GTA5 sampler fallback: hash=0x%016llx "
-				            "stage=pixel pc=0x%08x; replacing invalid dword 3 with 0u\n",
-				            static_cast<unsigned long long>(m_program.shader_hash), pc);
-				descriptor.dwords[3] = Value(0u);
-				if (!ValidateSource(descriptor, bad_dword)) {
-					Fail(pc, fmt::format("{} dword {} is not a valid runtime value after GTA5 fallback",
-					                     ValueOpcodeName(expected), bad_dword));
-				}
+			    ApplySamplerWordFallback(descriptor, pc)) {
+				// Every invalid sampler word was replaced with its zero default.
+			} else if (expected == ValueOpcode::GetImageResource &&
+			    ApplyImageAddressFallback(descriptor, pc, bad_dword)) {
+				// The image base was cleared, so the renderer binds an empty image.
 			} else if (expected == ValueOpcode::GetBufferResource &&
 			    std::all_of(descriptor.dwords.begin(), descriptor.dwords.begin() + width,
 			                [](Value word) { return word.Resolve().GetType() == Type::U32; })) {

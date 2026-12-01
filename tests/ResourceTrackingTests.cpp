@@ -5761,10 +5761,10 @@ void TestSampleAdjustSamplerScratch() {
   CheckRejected(Decoder::ImageSampleFlagAdjust, 30u, 0u, 0x200,
                 "SampleAdjust canonicalization discarded border-mode bits");
   CheckRejected(0u, 12u, 0x5298508a1c4defe7ull, 0x200,
-                "GTA5 workaround escaped its target instruction");
+                "sampler word 3 workaround escaped its target instruction");
 }
 
-void TestGta5SamplerDword3Fallback() {
+void TestSamplerDword3Fallback() {
   constexpr uint64_t shader_hash = 0x5298508a1c4defe7ull;
   constexpr uint32_t sample_pc = 0xc8u;
   Fixture fixture(ShaderType::Pixel);
@@ -5793,10 +5793,10 @@ void TestGta5SamplerDword3Fallback() {
 
   fixture.PlanAndTrack();
   Check(fixture.program.info.samplers.size() == 1u,
-        "GTA5 sampler fallback did not retain the sampler");
+        "sampler dword 3 fallback did not retain the sampler");
   const auto source = fixture.program.info.samplers[0].source;
   Check(fixture.program.descriptor_sources[source].dwords[3].Resolve() == Value(0u),
-        "GTA5 sampler fallback did not replace invalid dword 3");
+        "sampler dword 3 fallback did not replace invalid dword 3");
 }
 
 void TestSamplerWordFallback() {
@@ -5822,6 +5822,59 @@ void TestSamplerWordFallback() {
   const auto source = fixture.program.info.samplers[0].source;
   Check(fixture.program.descriptor_sources[source].dwords[0].Resolve() == Value(0u),
         "sampler word fallback did not replace an unsupported runtime word");
+}
+
+void TestSamplerMultipleWordFallback() {
+  Fixture fixture(ShaderType::Pixel);
+  fixture.program.shader_hash = 0x0fedcba987654321ull;
+  const auto invalid0 = fixture.Emit(ValueOpcode::UndefU32);
+  const auto invalid1 = fixture.Emit(ValueOpcode::UndefU32);
+  const auto image = fixture.Image(
+      {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u)},
+      0x244u);
+  const auto sampler = fixture.Sampler(
+      {invalid0, invalid1, Value(0u), Value(0u)}, 0x244u);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Image;
+  memory.image_dimension = Decoder::ImageDimension::Dim2D;
+  fixture.Emit(ValueOpcode::ImageSampleRaw,
+               {image, sampler, fixture.ImageAddress(), Value(true)},
+               fixture.AddMemory(memory, 0x244u));
+
+  fixture.PlanAndTrack();
+  Check(fixture.program.info.samplers.size() == 1u,
+        "multi-word sampler fallback did not retain the sampler");
+  const auto source = fixture.program.info.samplers[0].source;
+  Check(fixture.program.descriptor_sources[source].dwords[0].Resolve() == Value(0u),
+        "multi-word sampler fallback did not replace the first unsupported word");
+  Check(fixture.program.descriptor_sources[source].dwords[1].Resolve() == Value(0u),
+        "multi-word sampler fallback did not replace the second unsupported word");
+}
+
+void TestImageAddressFallback() {
+  Fixture fixture(ShaderType::Compute);
+  fixture.program.shader_hash = 0x13579bdf2468ace0ull;
+  const auto invalid = fixture.Emit(ValueOpcode::UndefU32);
+  const auto image = fixture.Image(
+      {invalid, Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u)},
+      0x48u);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Image;
+  memory.image_dimension = Decoder::ImageDimension::Dim2D;
+  fixture.Emit(ValueOpcode::ImageRead,
+               {image, fixture.ImageAddress(), Value(true)},
+               fixture.AddMemory(memory, 0x48u));
+
+  fixture.PlanAndTrack();
+  Check(fixture.program.info.images.size() == 1u,
+        "image address fallback did not retain the image");
+  const auto source = fixture.program.info.images[0].source;
+  Check(fixture.program.descriptor_sources[source].dwords[0].Resolve() == Value(0u),
+        "image address fallback did not clear the low address word");
+  Check(fixture.program.descriptor_sources[source].dwords[1].Resolve() == Value(0u),
+        "image address fallback did not clear the high address word");
 }
 
 void TestFmaskLoadSpecialization() {
@@ -9432,8 +9485,10 @@ int main() {
     Run("images and samplers", TestImagesSamplersAndAliases);
     Run("independent image/sampler pairs", TestIndependentImageSamplerPairs);
     Run("SampleAdjust sampler scratch", TestSampleAdjustSamplerScratch);
-    Run("GTA5 sampler dword 3 fallback", TestGta5SamplerDword3Fallback);
+    Run("sampler dword 3 fallback", TestSamplerDword3Fallback);
     Run("sampler word fallback", TestSamplerWordFallback);
+    Run("multiple sampler word fallback", TestSamplerMultipleWordFallback);
+    Run("image address fallback", TestImageAddressFallback);
     Run("FMASK load specialization", TestFmaskLoadSpecialization);
     Run("folded image operation memory", TestFoldedImageOperationMemory);
     Run("gather LOD sampler validation", TestGatherLodSamplerValidation);
