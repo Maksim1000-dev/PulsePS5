@@ -1,6 +1,7 @@
 #include "updateChecker.h"
 
 #include "kytyGitVersion.h"
+#include "updateDialog.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -217,25 +218,14 @@ void UpdateChecker::CheckCurrent(const UpdateRelease::Info& current, bool manual
 }
 
 void UpdateChecker::OfferUpdate() {
-	QMessageBox question(QMessageBox::Information, tr("PulsePS5 Update"),
-	                     tr("Version %1 is available.\n\nCurrent: %2\n\n"
-	                        "Download and install it now? The launcher will restart. Your settings "
-	                        "and games are kept.")
-	                         .arg(m_release.tag, QString::fromLatin1(KYTY_RELEASE_TAG)),
-	                     QMessageBox::Yes | QMessageBox::Open | QMessageBox::Cancel, m_parent);
-	question.setTextFormat(Qt::PlainText);
-	question.setDetailedText(m_release.notes.isEmpty() ? tr("No release notes are available.")
-	                                                   : m_release.notes);
-	question.button(QMessageBox::Yes)->setText(tr("Install Update"));
-	question.button(QMessageBox::Open)->setText(tr("Open Release Page"));
-	question.setDefaultButton(QMessageBox::Yes);
-	const auto answer = question.exec();
-	if (answer == QMessageBox::Yes) {
-		Download();
-		return;
-	}
-	if (answer == QMessageBox::Open) {
-		QDesktopServices::openUrl(m_release.page_url);
+	UpdateDialog dialog(m_release, QString::fromLatin1(KYTY_RELEASE_TAG), m_parent);
+	dialog.exec();
+	switch (dialog.ChosenAction()) {
+		case UpdateDialog::Action::Install: Download(); return;
+		case UpdateDialog::Action::OpenPage:
+			QDesktopServices::openUrl(m_release.page_url);
+			break;
+		case UpdateDialog::Action::Later: break;
 	}
 	Finish();
 }
@@ -278,7 +268,9 @@ void UpdateChecker::Download() {
 	m_progress = new QProgressDialog(tr("Downloading %1…").arg(m_release.tag), tr("Cancel"), 0, 100,
 	                                 m_parent);
 	m_progress->setWindowTitle(tr("PulsePS5 Update"));
+	m_progress->setWindowFlag(Qt::WindowContextHelpButtonHint, false);
 	m_progress->setWindowModality(Qt::ApplicationModal);
+	m_progress->setMinimumWidth(480);
 	m_progress->setAutoClose(false);
 	m_progress->setAutoReset(false);
 	m_progress->setMinimumDuration(0);
