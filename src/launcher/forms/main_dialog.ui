@@ -13,7 +13,7 @@
   <property name="minimumSize">
    <size>
     <width>960</width>
-    <height>680</height>
+    <height>640</height>
    </size>
   </property>
   <property name="windowTitle">
@@ -22,286 +22,169 @@
   <property name="locale">
    <locale language="English" country="UnitedStates"/>
   </property>
-  <layout class="QGridLayout" name="gridLayout">
-   <item row="0" column="0">
-    <layout class="QVBoxLayout" name="verticalLayout_5">
-     <item>
-      <widget class="QFrame" name="pulse_header">
-       <property name="frameShape">
-        <enum>QFrame::StyledPanel</enum>
-       </property>
-       <property name="frameShadow">
-        <enum>QFrame::Plain</enum>
-       </property>
-       <layout class="QHBoxLayout" name="pulse_header_layout">
-        <property name="leftMargin">
-         <number>22</number>
+  <layout class="QVBoxLayout" name="main_layout">
+   <property name="spacing">
+    <number>0</number>
+   </property>
+   <property name="leftMargin">
+    <number>0</number>
+   </property>
+   <property name="topMargin">
+    <number>0</number>
+   </property>
+   <property name="rightMargin">
+    <number>0</number>
+   </property>
+   <property name="bottomMargin">
+    <number>0</number>
+   </property>
+   <item>
+    <widget class="ConfigurationListWidget" name="widget" native="true">
+     <property name="sizePolicy">
+      <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+       <horstretch>1</horstretch>
+       <verstretch>1</verstretch>
+      </sizepolicy>
+     </property>
+     <property name="minimumSize">
+      <size>
+       <width>400</width>
+       <height>300</height>
+      </size>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QFrame" name="launcher_footer">
+     <property name="minimumSize">
+      <size>
+       <width>0</width>
+       <height>36</height>
+      </size>
+     </property>
+     <property name="frameShape">
+      <enum>QFrame::NoFrame</enum>
+     </property>
+     <layout class="QHBoxLayout" name="footer_layout">
+      <property name="spacing">
+       <number>12</number>
+      </property>
+      <property name="leftMargin">
+       <number>22</number>
+      </property>
+      <property name="topMargin">
+       <number>4</number>
+      </property>
+      <property name="rightMargin">
+       <number>22</number>
+      </property>
+      <property name="bottomMargin">
+       <number>6</number>
+      </property>
+      <item>
+       <widget class="QLabel" name="label_Version">
+        <property name="text">
+         <string>Version:</string>
         </property>
-        <property name="topMargin">
-         <number>16</number>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="check_updates_link">
+        <property name="text">
+         <string>&lt;a href=&quot;check&quot;&gt;Check for updates&lt;/a&gt;</string>
         </property>
-        <property name="rightMargin">
-         <number>22</number>
+        <property name="textFormat">
+         <enum>Qt::RichText</enum>
         </property>
-        <property name="bottomMargin">
-         <number>16</number>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_settings_file">
+        <property name="visible">
+         <bool>false</bool>
+        </property>
+        <property name="text">
+         <string>TextLabel</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_Interpreter">
+        <property name="visible">
+         <bool>false</bool>
+        </property>
+        <property name="text">
+         <string>TextLabel</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <spacer name="footer_spacer">
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="sizeHint" stdset="0">
+         <size>
+          <width>40</width>
+          <height>20</height>
+         </size>
+        </property>
+       </spacer>
+      </item>
+      <item>
+       <widget class="QLabel" name="label_theme">
+        <property name="text">
+         <string>Theme:</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QComboBox" name="theme_combo">
+        <property name="minimumSize">
+         <size>
+          <width>104</width>
+          <height>24</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>120</width>
+          <height>24</height>
+         </size>
         </property>
         <item>
-         <layout class="QVBoxLayout" name="pulse_brand_layout">
-          <property name="spacing">
-           <number>2</number>
-          </property>
-          <item>
-           <widget class="QLabel" name="pulse_brand_label">
-            <property name="text">
-             <string>PulsePS5</string>
-            </property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QLabel" name="pulse_tagline_label">
-            <property name="text">
-             <string>CONSOLE-INSPIRED GAME LIBRARY</string>
-            </property>
-           </widget>
-          </item>
-         </layout>
-        </item>
-        <item>
-         <spacer name="pulse_header_spacer">
-          <property name="orientation">
-           <enum>Qt::Horizontal</enum>
-          </property>
-          <property name="sizeHint" stdset="0">
-           <size>
-            <width>40</width>
-            <height>20</height>
-           </size>
-          </property>
-         </spacer>
-        </item>
-        <item>
-         <widget class="QLabel" name="pulse_library_badge">
-          <property name="text">
-           <string>GAME LIBRARY</string>
-          </property>
-          <property name="alignment">
-           <set>Qt::AlignCenter</set>
-          </property>
-         </widget>
-        </item>
-       </layout>
-      </widget>
-     </item>
-     <item>
-      <widget class="QFrame" name="pulse_hero_panel">
-       <property name="minimumSize">
-        <size>
-         <width>0</width>
-         <height>176</height>
-        </size>
-       </property>
-       <property name="frameShape">
-        <enum>QFrame::StyledPanel</enum>
-       </property>
-       <layout class="QHBoxLayout" name="pulse_hero_layout">
-        <property name="leftMargin"><number>20</number></property>
-        <property name="topMargin"><number>14</number></property>
-        <property name="rightMargin"><number>20</number></property>
-        <property name="bottomMargin"><number>14</number></property>
-        <item>
-         <widget class="QLabel" name="hero_art">
-          <property name="minimumSize"><size><width>132</width><height>132</height></size></property>
-          <property name="maximumSize"><size><width>132</width><height>132</height></size></property>
-          <property name="text"><string>PS5</string></property>
-          <property name="alignment"><set>Qt::AlignCenter</set></property>
-         </widget>
-        </item>
-        <item>
-         <layout class="QVBoxLayout" name="pulse_hero_text_layout">
-          <property name="spacing"><number>5</number></property>
-          <item>
-           <widget class="QLabel" name="hero_eyebrow">
-            <property name="text"><string>NOW IN YOUR LIBRARY</string></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QLabel" name="hero_title">
-            <property name="text"><string>Choose a game to begin</string></property>
-            <property name="wordWrap"><bool>true</bool></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QLabel" name="hero_metadata">
-            <property name="text"><string>Your PS5 library, reimagined.</string></property>
-            <property name="wordWrap"><bool>true</bool></property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QLabel" name="hero_status">
-            <property name="text"><string/></property>
-            <property name="visible"><bool>false</bool></property>
-            <property name="toolTip"><string/></property>
-          </widget>
-          </item>
-          <item>
-           <widget class="QPushButton" name="hero_play_button">
-            <property name="maximumSize"><size><width>180</width><height>44</height></size></property>
-            <property name="text"><string>PLAY</string></property>
-            <property name="enabled"><bool>false</bool></property>
-           </widget>
-          </item>
-         </layout>
-        </item>
-        <item>
-         <spacer name="pulse_hero_spacer">
-          <property name="orientation"><enum>Qt::Horizontal</enum></property>
-          <property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property>
-         </spacer>
-        </item>
-       </layout>
-      </widget>
-     </item>
-     <item>
-      <layout class="QHBoxLayout" name="horizontalLayout_3">
-       <item>
-        <layout class="QVBoxLayout" name="verticalLayout_3">
-         <item>
-          <widget class="ConfigurationListWidget" name="widget" native="true">
-           <property name="sizePolicy">
-            <sizepolicy hsizetype="MinimumExpanding" vsizetype="Preferred">
-             <horstretch>0</horstretch>
-             <verstretch>0</verstretch>
-            </sizepolicy>
-           </property>
-           <property name="minimumSize">
-            <size>
-             <width>400</width>
-             <height>300</height>
-            </size>
-           </property>
-          </widget>
-         </item>
-        </layout>
-       </item>
-      </layout>
-     </item>
-     <item>
-      <layout class="QVBoxLayout" name="verticalLayout_4">
-       <item>
-        <widget class="QLabel" name="label_settings_file">
          <property name="text">
-          <string>TextLabel</string>
+          <string>System</string>
          </property>
-        </widget>
-       </item>
-       <item>
-        <widget class="QLabel" name="label_Interpreter">
-         <property name="frameShape">
-          <enum>QFrame::NoFrame</enum>
-         </property>
-         <property name="frameShadow">
-          <enum>QFrame::Sunken</enum>
-         </property>
+        </item>
+        <item>
          <property name="text">
-          <string>TextLabel</string>
+          <string>Dark</string>
          </property>
-        </widget>
-       </item>
-       <item>
-        <layout class="QHBoxLayout" name="versionLayout">
-         <item>
-          <widget class="QLabel" name="label_Version">
-           <property name="text">
-            <string>TextLabel</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QLabel" name="check_updates_link">
-           <property name="text">
-            <string>&lt;a href=&quot;check&quot;&gt;Check for updates&lt;/a&gt;</string>
-           </property>
-           <property name="textFormat">
-            <enum>Qt::RichText</enum>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <spacer name="versionSpacer">
-           <property name="orientation">
-            <enum>Qt::Horizontal</enum>
-           </property>
-           <property name="sizeHint" stdset="0">
-            <size>
-             <width>40</width>
-             <height>20</height>
-            </size>
-           </property>
-          </spacer>
-         </item>
-        </layout>
-       </item>
-       <item>
-        <widget class="QCheckBox" name="check_updates_on_startup">
+        </item>
+        <item>
          <property name="text">
-          <string>Check for updates on startup</string>
+          <string>Light</string>
          </property>
-        </widget>
-       </item>
-       <item>
-        <widget class="QCheckBox" name="close_terminal">
-         <property name="text">
-          <string>Close terminal automatically</string>
-         </property>
-        </widget>
-       </item>
-       <item>
-        <layout class="QHBoxLayout" name="themeLayout">
-         <item>
-          <widget class="QLabel" name="label_theme">
-           <property name="text">
-            <string>Theme:</string>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <widget class="QComboBox" name="theme_combo">
-           <item>
-            <property name="text">
-             <string>System</string>
-            </property>
-           </item>
-           <item>
-            <property name="text">
-             <string>Dark</string>
-            </property>
-           </item>
-           <item>
-            <property name="text">
-             <string>Light</string>
-            </property>
-           </item>
-          </widget>
-         </item>
-         <item>
-          <spacer name="themeSpacer">
-           <property name="orientation">
-            <enum>Qt::Horizontal</enum>
-           </property>
-           <property name="sizeHint" stdset="0">
-            <size>
-             <width>40</width>
-             <height>20</height>
-            </size>
-           </property>
-          </spacer>
-         </item>
-        </layout>
-       </item>
-      </layout>
-     </item>
-    </layout>
+        </item>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="check_updates_on_startup">
+        <property name="text">
+         <string>Updates at startup</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="close_terminal">
+        <property name="text">
+         <string>Close terminal</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
    </item>
   </layout>
  </widget>

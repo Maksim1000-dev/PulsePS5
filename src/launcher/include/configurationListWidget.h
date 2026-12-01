@@ -66,6 +66,7 @@ public slots:
 
 protected slots:
 
+	void add_game_directory();
 	void edit_configuration();
 	void delete_configuartion();
 	void edit_global_settings();

@@ -69,6 +69,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -199,14 +200,27 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	m_compatibility = new CompatibilityDatabase(
 	    QCoreApplication::arguments().contains(QStringLiteral("--local")), this);
 	m_ui->setupUi(this);
+	m_ui->library_logo_icon->setPixmap(
+	    QIcon(QStringLiteral(":/icons/pulse.svg")).pixmap(m_ui->library_logo_icon->size()));
 
 	m_ui->refresh_action->setShortcuts(QKeySequence::Refresh);
 	m_ui->refresh_button->setDefaultAction(m_ui->refresh_action);
 	addAction(m_ui->refresh_action);
 
 	UpdateToolbarIcons();
-	m_ui->global_settings_button->setToolTip(tr("Edit global settings and game folders"));
+	m_ui->global_settings_button->setToolTip(tr("Settings"));
+	m_ui->add_folder_button->setToolTip(tr("Add a game folder to the library"));
 	m_ui->input_mapping_button->setToolTip(tr("Edit global input mapping"));
+
+	auto* settings_menu = new QMenu(m_ui->global_settings_button);
+	settings_menu->addAction(tr("Emulator settings..."), this,
+	                         &ConfigurationListWidget::edit_global_settings);
+	settings_menu->addAction(tr("Input mapping..."), this,
+	                         &ConfigurationListWidget::edit_input_mapping);
+	settings_menu->addAction(tr("Trophy overview..."), this,
+	                         &ConfigurationListWidget::ViewTrophyOverview);
+	m_ui->global_settings_button->setMenu(settings_menu);
+	m_ui->global_settings_button->setPopupMode(QToolButton::InstantPopup);
 
 	m_ui->delete_button->setEnabled(false);
 	m_ui->edit_button->setEnabled(false);
@@ -233,8 +247,8 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 
 	connect(m_ui->refresh_action, &QAction::triggered, this,
 	        &ConfigurationListWidget::ScanGameDirectory);
-	connect(m_ui->global_settings_button, &QToolButton::clicked, this,
-	        &ConfigurationListWidget::edit_global_settings);
+	connect(m_ui->add_folder_button, &QToolButton::clicked, this,
+	        &ConfigurationListWidget::add_game_directory);
 	connect(m_ui->input_mapping_button, &QToolButton::clicked, this,
 	        &ConfigurationListWidget::edit_input_mapping);
 	connect(m_ui->edit_button, &QToolButton::clicked, this,
@@ -257,12 +271,12 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 		        ShowContextMenu(m_ui->cfgs_list->itemFromIndex(m_ui->cfgs_grid->indexAt(pos)));
 	        });
 	connect(m_ui->grid_view_button, &QToolButton::toggled, this, [this](bool grid) {
-		m_ui->grid_size_slider->setVisible(grid);
 		auto* view = grid ? static_cast<QAbstractItemView*>(m_ui->cfgs_grid) : m_ui->cfgs_list;
 		m_ui->game_views->setCurrentWidget(view);
 		view->setCurrentIndex(view->currentIndex().siblingAtColumn(GAME_NAME_COLUMN));
 		view->scrollTo(view->currentIndex());
 		view->setFocus();
+		UpdateToolbarIcons();
 	});
 	connect(m_ui->grid_view_button, &QToolButton::clicked, this,
 	        &ConfigurationListWidget::WriteSettings);
@@ -275,7 +289,6 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	        &ConfigurationListWidget::ApplyCompatibility);
 
 	ReadSettings();
-	m_ui->grid_size_slider->setVisible(m_ui->grid_view_button->isChecked());
 	const int grid_size = m_ui->grid_size_slider->value();
 	m_ui->cfgs_grid->setIconSize(QSize(grid_size, grid_size));
 	connect(m_ui->grid_size_slider, &QSlider::valueChanged, this, [this](int width) {
@@ -325,7 +338,12 @@ void ConfigurationListWidget::UpdateToolbarIcons() {
 	set_icon(m_ui->edit_button, QStringLiteral(":/icons/edit-configuration.svg"));
 	set_icon(m_ui->delete_button, QStringLiteral(":/icons/remove-configuration.svg"));
 	set_icon(m_ui->trophy_overview_button, QStringLiteral(":/icons/trophy.svg"));
-	set_icon(m_ui->grid_view_button, QStringLiteral(":/icons/grid-view.svg"));
+	const bool grid_checked = m_ui->grid_view_button->isChecked();
+	set_icon(m_ui->grid_view_button, grid_checked ? QStringLiteral(":/icons/list-view.svg")
+	                                             : QStringLiteral(":/icons/grid-view.svg"));
+	m_ui->grid_view_button->setToolTip(grid_checked ? tr("Switch to list view")
+	                                                : tr("Switch to grid view"));
+	m_ui->grid_view_button->setAccessibleName(m_ui->grid_view_button->toolTip());
 }
 
 void ConfigurationListWidget::WriteSettings() {
@@ -406,7 +424,7 @@ void ConfigurationListWidget::ReadSettings() {
 	ConfigurationEditDialog::ReadSettings(*s);
 
 	s->beginGroup(CONF_LAUNCHER);
-	m_ui->grid_view_button->setChecked(s->value("grid_view", false).toBool());
+	m_ui->grid_view_button->setChecked(s->value("grid_view", true).toBool());
 	m_ui->grid_size_slider->setValue(
 	    s->value("grid_icon_width", m_ui->grid_size_slider->value()).toInt());
 	m_game_dirs = NormalizeGameDirectories(SettingsStringList(s->value(CONF_GAME_DIRS)));
@@ -865,6 +883,28 @@ void ConfigurationListWidget::ScanGameDirectory() {
 	SelectItem(selected_item);
 }
 
+void ConfigurationListWidget::add_game_directory() {
+	const auto directory = QFileDialog::getExistingDirectory(
+	    this, tr("Add game folder"), {},
+	    QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+	const auto normalized = NormalizeGameDirectory(directory);
+	if (normalized.isEmpty()) {
+		return;
+	}
+
+	const auto key = PathKey(normalized);
+	const bool exists =
+	    std::any_of(m_game_dirs.cbegin(), m_game_dirs.cend(), [&key](const QString& dir) {
+		    return PathKey(dir) == key;
+	    });
+	if (!exists) {
+		m_game_dirs.append(normalized);
+		m_game_dirs = NormalizeGameDirectories(m_game_dirs);
+		WriteSettings();
+	}
+	ScanGameDirectory();
+}
+
 void ConfigurationListWidget::edit_configuration() {
 	auto* item = static_cast<ConfigurationItem*>(m_ui->cfgs_list->currentItem());
 	if (item == nullptr) {
@@ -1205,14 +1245,34 @@ void ConfigurationListWidget::compress_game() {
 
 	// Cancel through a flag, not the future, so a pack that already succeeded keeps its result.
 	auto  canceled = std::make_shared<std::atomic_bool>(false);
+	auto  started  = std::make_shared<std::chrono::steady_clock::time_point>(
+	    std::chrono::steady_clock::now());
 	auto* progress = new QProgressDialog(
 	    tr("Compressing %1...").arg(QDir::toNativeSeparators(base)), tr("Cancel"), 0, 1000, this);
 	auto* watcher  = new QFutureWatcher<bool>(this);
 	// Stay modal through finalization and fsync, which follow the last progress step.
 	progress->setAutoReset(false);
 	connect(progress, &QProgressDialog::canceled, this, [canceled] { *canceled = true; });
-	connect(watcher, &QFutureWatcher<bool>::progressValueChanged, progress,
-	        &QProgressDialog::setValue);
+	connect(watcher, &QFutureWatcher<bool>::progressValueChanged, this,
+	        [this, progress, started, base](int value) {
+		        progress->setValue(value);
+		        const auto percent = value / 10;
+		        auto       text =
+		            tr("Compressing %1... %2%").arg(QDir::toNativeSeparators(base)).arg(percent);
+		        if (value > 0 && value < 1000) {
+			        const auto elapsed =
+			            std::chrono::duration_cast<std::chrono::seconds>(
+			                std::chrono::steady_clock::now() - *started)
+			                .count();
+			        const auto remaining = elapsed * (1000 - value) / value;
+			        if (remaining > 0) {
+				        text += tr(" — about %1 min %2 s remaining")
+				                    .arg(remaining / 60)
+				                    .arg(remaining % 60);
+			        }
+		        }
+		        progress->setLabelText(text);
+	        });
 	connect(watcher, &QFutureWatcher<bool>::finished, this,
 	        [this, progress, watcher, canceled, base, archive, title] {
 		        // finished can arrive inside the modal dialog's setValue event processing.
