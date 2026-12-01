@@ -59,6 +59,7 @@ int main(int argc, char** argv) {
 	subsystems.Initialize<Log::Lifecycle>();
 	// Guest threads allocate their TLS in guest memory.
 	subsystems.Initialize<LibKernel::Memory::Lifecycle>();
+	LibKernel::Memory::ReserveGuestAddressSpace();
 	LibKernel::Initialize();
 	LibKernel::PthreadInitSelfForMainThread();
 	testing::InitGoogleTest(&argc, argv);

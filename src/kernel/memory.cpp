@@ -766,6 +766,7 @@ static std::unique_ptr<FlexibleMemory>    g_flexible_memory;
 static std::unique_ptr<PooledMemory>      g_pooled_memory;
 static std::unique_ptr<VirtualRanges>     g_virtual_ranges;
 static std::unique_ptr<GuestAddressSpace> g_guest_address_space;
+static bool                               g_guest_address_space_ready = false;
 static callback_func_t                    g_alloc_callback        = nullptr;
 static callback_func_t                    g_free_callback         = nullptr;
 static std::atomic<uint64_t>              g_memory_pool_committed = 0;
@@ -989,8 +990,16 @@ void Initialize() {
 	g_flexible_memory     = std::make_unique<FlexibleMemory>();
 	g_pooled_memory       = std::make_unique<PooledMemory>();
 	g_virtual_ranges      = std::make_unique<VirtualRanges>();
+}
+
+void ReserveGuestAddressSpace() {
+	if (g_guest_address_space == nullptr || g_guest_address_space_ready) {
+		return;
+	}
+	(void)g_guest_address_space->ReserveRemainingGuestRegions();
 	EXIT_IF(!g_guest_address_space->SelfTest());
 	EXIT_IF(!SelfTestSub64SharedPlaceholderAlias());
+	g_guest_address_space_ready = true;
 }
 
 void Shutdown() {
@@ -999,6 +1008,7 @@ void Shutdown() {
 	g_physical_memory.reset();
 	g_virtual_ranges.reset();
 	g_guest_address_space.reset();
+	g_guest_address_space_ready = false;
 }
 
 struct AlignedPos {

@@ -77,6 +77,10 @@ void Initialize() {
 	auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
 	g_renderer      = &presenter.Renderer();
 	g_renderer->InitializeGpu(&video_out);
+	// Host drivers such as NVIDIA NGX (DLSS) and ray tracing need address space while the
+	// Vulkan device is created. Finish the guest reservation only after that succeeded, before
+	// the native driver maps its fixed DMEM range.
+	Libs::LibKernel::Memory::ReserveGuestAddressSpace();
 	// Native driver module startup reserves its DMEM before the guest can allocate it.
 	EXIT_IF(AgcDriver::Initialize() != OK);
 	ShaderInit();

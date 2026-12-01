@@ -108,6 +108,9 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	}
 
 	// Initialization order is explicit; destruction is automatic and reversed.
+	// Memory reserves only the fixed system region here. The remaining guest regions are
+	// reserved from Agc::Initialize() after the Vulkan device exists, so host drivers such as
+	// NVIDIA NGX (DLSS) and ray tracing can allocate their own virtual address space first.
 	subsystems.Initialize<Libs::LibKernel::PthreadLifecycle>();
 	subsystems.Initialize<Profiler::Lifecycle>();
 	subsystems.Initialize<Libs::Network::Lifecycle>();

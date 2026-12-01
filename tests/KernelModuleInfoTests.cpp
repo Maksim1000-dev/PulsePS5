@@ -249,6 +249,7 @@ int main(int argc, char** argv) {
 	subsystems.Initialize<Config::Lifecycle>();
 	subsystems.Initialize<Log::Lifecycle>();
 	subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+	Libs::LibKernel::Memory::ReserveGuestAddressSpace();
 	testing::InitGoogleTest(&argc, argv);
 	const int result = RUN_ALL_TESTS();
 	subsystems.Destroy();

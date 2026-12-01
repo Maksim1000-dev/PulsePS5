@@ -13,6 +13,10 @@ enum class PageFaultAccess;
 namespace Libs::LibKernel::Memory {
 
 void Initialize();
+// Reserves the guest address-space regions that are deliberately left free during
+// Initialize(), once host subsystems such as the Vulkan device have finished allocating.
+// Must be called before the native GPU driver maps its DMEM or any guest code runs.
+void ReserveGuestAddressSpace();
 void Shutdown();
 
 // Guest memory usage for the performance panel. Takes only bookkeeping locks, so it never

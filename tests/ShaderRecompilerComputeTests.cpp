@@ -1195,6 +1195,7 @@ void EnsureConfigInitialized() {
     Config::Load(options);
     subsystems.Initialize<Log::Lifecycle>();
     subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+    Libs::LibKernel::Memory::ReserveGuestAddressSpace();
     ShaderInit();
     config_initialized = true;
   }

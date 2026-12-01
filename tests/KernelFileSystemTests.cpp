@@ -3077,6 +3077,7 @@ int main(int argc, char** argv) {
   subsystems.Initialize<Log::Lifecycle>();
   // Guest threads allocate their TLS in guest memory.
   subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+  Libs::LibKernel::Memory::ReserveGuestAddressSpace();
 
   if (argc == 2 && std::string_view(argv[1]) == "--network-only") {
 #if defined(__linux__)

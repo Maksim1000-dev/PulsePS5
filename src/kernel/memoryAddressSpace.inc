@@ -454,8 +454,30 @@ public:
 		GetSystemInfo(&info);
 		m_granularity = info.dwAllocationGranularity;
 #endif
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// Reserve only the fixed system region before the Vulkan device exists. Drivers such
+		// as NVIDIA NGX (DLSS) and the ray-tracing runtime need host virtual address space for
+		// their own allocations; filling the whole guest layout here makes vkCreateDevice fail
+		// with VK_ERROR_INITIALIZATION_FAILED. The remaining regions are reserved after the
+		// host GPU driver has initialized.
+		ReserveGuestRegions(0, 1);
+#else
 		ReserveGuestRegions();
+#endif
 		m_backing = new GuestBackingStore(backing_size);
+	}
+
+	// Reserves the user and extended-memory regions after the host GPU driver has created its
+	// device. Returns true only when this call performed the reservation.
+	bool ReserveRemainingGuestRegions() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (m_remaining_reserved) return false;
+		ReserveGuestRegions(1, 3);
+		m_remaining_reserved = true;
+		return true;
+#else
+		return false;
+#endif
 	}
 
 	~GuestAddressSpace() {
@@ -875,7 +897,7 @@ private:
 	}
 #endif
 
-	void ReserveGuestRegions() {
+	void ReserveGuestRegions(size_t first_region = 0, size_t last_region = 3) {
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
 		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
@@ -885,7 +907,9 @@ private:
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		constexpr uint64_t MinimumRegionSize = 0x1000000;
 		const auto         process           = GetCurrentProcess();
-		for (const auto& [guest_start, guest_end]: regions) {
+		for (size_t region_index = first_region;
+		     region_index < last_region && region_index < regions.size(); ++region_index) {
+			const auto [guest_start, guest_end] = regions[region_index];
 			auto next_addr = guest_start;
 			while (next_addr < guest_end) {
 				MEMORY_BASIC_INFORMATION info {};
@@ -966,7 +990,9 @@ private:
 			}
 		};
 
-		for (const auto& [region_start, region_end]: regions) {
+		for (size_t region_index = first_region;
+		     region_index < last_region && region_index < regions.size(); ++region_index) {
+			const auto [region_start, region_end] = regions[region_index];
 			auto current = region_start;
 
 			for (const auto& [mapping_start, mapping_end]: occupied) {
@@ -992,7 +1018,9 @@ private:
 			}
 		}
 #else
-		for (const auto& [start, end]: regions) {
+		for (size_t region_index = first_region;
+		     region_index < last_region && region_index < regions.size(); ++region_index) {
+			const auto [start, end] = regions[region_index];
 			int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
 #if defined(KYTY_LINKED_GUEST_ADDRESS_SPACE)
 			flags |= MAP_FIXED;
@@ -1141,6 +1169,7 @@ private:
 	std::map<uint64_t, uint64_t>               m_free;
 	std::map<uint64_t, MappedRegion>            m_mapped;
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
-	uint64_t                                   m_granularity = 0x10000;
-	GuestBackingStore*                         m_backing     = nullptr;
+	uint64_t                                   m_granularity        = 0x10000;
+	GuestBackingStore*                         m_backing            = nullptr;
+	bool                                       m_remaining_reserved = false;
 };

@@ -221,6 +221,10 @@ void InitSubsystems() {
 	      "flexible memory does not default to 448 MiB without param.json");
 
 	subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+	// Mirror emulator init order (see agc.cpp): the remaining guest regions are reserved
+	// after the host GPU driver has created its device. This host-only harness has no GPU,
+	// so complete the reservation explicitly.
+	Libs::LibKernel::Memory::ReserveGuestAddressSpace();
 
 	initialized = true;
 }
