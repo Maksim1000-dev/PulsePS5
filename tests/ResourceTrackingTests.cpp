@@ -7022,6 +7022,27 @@ void TestGpuSelectedBufferRecords() {
              "not a valid runtime value", "split dynamic descriptor offsets lost independent U32 wrapping");
 }
 
+void TestGpuSelectedFormattedVectorFallback() {
+  const std::array cases {
+      std::pair{ValueOpcode::LoadBufferU32x2, 2u},
+      std::pair{ValueOpcode::LoadBufferU32x3, 3u},
+      std::pair{ValueOpcode::LoadBufferU32x4, 4u},
+  };
+  for (const auto [opcode, components] : cases) {
+    Fixture f;
+    const auto group = f.Emit(ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)), Value(0u)});
+    const auto handle = f.Buffer({group, Value(1u), Value(2u), Value(3u)});
+    const auto flags = f.AddMemory({.kind = ResourceKind::Buffer,
+        .data_dwords = components, .data_bits = 32u, .component_count = components,
+        .formatted = true, .idxen = true}, 0x2f8u);
+    f.Emit(opcode, {handle, Value(0u), Value(0u), Value(0u), Value(true)}, flags);
+    f.PlanAndTrack();
+    Check(f.program.memory_info[flags.index].kind == ResourceKind::IndirectBuffer,
+          "formatted GPU-selected vector load did not become an indirect buffer");
+  }
+}
+
 void TestWorkgroupSelectedBufferRecords() {
   namespace Prospero = Libs::Graphics::Prospero;
   auto fixture = MakeBufferRecordFixture(1u, false, true, 0u, false, true);
@@ -9525,6 +9546,7 @@ int main() {
       TestGuardedWaterfallBufferRecords();
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
+    Run("GPU-selected formatted vector fallback", TestGpuSelectedFormattedVectorFallback);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);
