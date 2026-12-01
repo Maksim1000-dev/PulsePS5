@@ -34,6 +34,7 @@ QLabel* MakeVersionLabel(const QString& text, const char* object_name) {
 	auto* label = new QLabel(text);
 	label->setObjectName(QString::fromLatin1(object_name));
 	label->setTextFormat(Qt::PlainText);
+	label->setWordWrap(true);
 	label->setTextInteractionFlags(Qt::TextSelectableByMouse);
 	return label;
 }
@@ -57,6 +58,7 @@ UpdateDialog::UpdateDialog(const UpdateRelease::Info& release, const QString& cu
 
 	auto* header = new QFrame(this);
 	header->setObjectName(QStringLiteral("update_header"));
+	header->setAttribute(Qt::WA_StyledBackground, true);
 	auto* header_layout = new QHBoxLayout(header);
 	header_layout->setContentsMargins(20, 18, 20, 18);
 	header_layout->setSpacing(16);
@@ -97,6 +99,7 @@ UpdateDialog::UpdateDialog(const UpdateRelease::Info& release, const QString& cu
 
 	auto* versions = new QFrame(this);
 	versions->setObjectName(QStringLiteral("update_versions"));
+	versions->setAttribute(Qt::WA_StyledBackground, true);
 	auto* versions_layout = new QHBoxLayout(versions);
 	versions_layout->setContentsMargins(18, 13, 18, 13);
 	versions_layout->setSpacing(40);
