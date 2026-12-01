@@ -40,14 +40,36 @@ public:
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		m_handle = CreateFileMappingA(
-		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
-		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
+		// With an automatically managed paging file Windows can grow the commit limit after
+		// the first request fails. Retry briefly instead of aborting while the paging file is
+		// still being extended.
+		constexpr int  attempts = 5;
+		DWORD          last_error = 0;
+		for (int attempt = 0; attempt < attempts; ++attempt) {
+			m_handle = CreateFileMappingA(
+			    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
+			    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu),
+			    nullptr);
+			if (m_handle != nullptr) {
+				break;
+			}
+			last_error = GetLastError();
+			if (last_error != ERROR_NO_SYSTEM_RESOURCES &&
+			    last_error != ERROR_COMMITMENT_LIMIT) {
+				break;
+			}
+			if (attempt + 1 < attempts) {
+				LOGF("guest direct memory: waiting for the paging file to grow "
+				     "(attempt %d/%d, error 0x%08" PRIx32 ")\n",
+				     attempt + 1, attempts, static_cast<uint32_t>(last_error));
+				Sleep(2000);
+			}
+		}
 		if (m_handle == nullptr) {
 			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32
 			     ". Windows commits\n"
 			     "this up front, so the paging file is usually what needs to be larger.\n",
-			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
+			     m_size / (1024U * 1024U), static_cast<uint32_t>(last_error));
 		}
 		m_backing_base = static_cast<uint8_t*>(
 		    MapViewOfFile(m_handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, m_size));
