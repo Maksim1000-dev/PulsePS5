@@ -11,6 +11,9 @@ static constexpr uint64_t HOST_SYSTEM_RESERVED_MAX = 0x0fffffffffull;
 static constexpr uint64_t HOST_USER_MIN            = 0x1000000000ull;
 #endif
 static constexpr uint64_t HOST_USER_MAX = 0xfbffffffffull;
+// Guest loaders use fixed low user addresses. Keep this range mapped before host drivers
+// reserve their own address space; games need far less than this prefix.
+static constexpr uint64_t GuestUserPrefixSize = 0x2000000000ull; // 128 GiB
 
 static bool GuestFreeRangeContains(uint64_t base, uint64_t range_size, uint64_t candidate,
                                    uint64_t size) {
@@ -455,12 +458,17 @@ public:
 		m_granularity = info.dwAllocationGranularity;
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		// Reserve only the fixed system region before the Vulkan device exists. Drivers such
-		// as NVIDIA NGX (DLSS) and the ray-tracing runtime need host virtual address space for
-		// their own allocations; filling the whole guest layout here makes vkCreateDevice fail
-		// with VK_ERROR_INITIALIZATION_FAILED. The remaining regions are reserved after the
-		// host GPU driver has initialized.
+		// Reserve the fixed system region and the low part of the user region before the
+		// Vulkan device exists. Drivers such as NVIDIA NGX (DLSS) and the ray-tracing runtime
+		// need host virtual address space for their own allocations; filling the whole guest
+		// layout here makes vkCreateDevice fail with VK_ERROR_INITIALIZATION_FAILED.
+		//
+		// The low user range must stay reserved: guest loaders place fixed mappings at
+		// HOST_USER_MIN. Leaving the whole user region to the driver creates a hole there and
+		// the guest crashes before the first frame. Leave only the high part for the driver;
+		// reserve it after the device exists.
 		ReserveGuestRegions(0, 1);
+		ReserveGuestRegions(1, 2, HOST_USER_MIN, HOST_USER_MIN + GuestUserPrefixSize);
 #else
 		ReserveGuestRegions();
 #endif
@@ -472,7 +480,7 @@ public:
 	bool ReserveRemainingGuestRegions() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (m_remaining_reserved) return false;
-		ReserveGuestRegions(1, 3);
+		ReserveGuestRegions(1, 3, HOST_USER_MIN + GuestUserPrefixSize);
 		m_remaining_reserved = true;
 		return true;
 #else
@@ -897,19 +905,30 @@ private:
 	}
 #endif
 
-	void ReserveGuestRegions(size_t first_region = 0, size_t last_region = 3) {
+	void ReserveGuestRegions(size_t first_region = 0, size_t last_region = 3,
+	                        uint64_t user_begin = HOST_USER_MIN,
+	                        uint64_t user_end   = HOST_USER_MAX + 1u) {
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
 		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
 		    {kExtendedMemoryBase, kExtendedMemoryBase + kExtendedMemorySize},
 		}};
+		const auto region_bounds = [&](size_t region_index) {
+			auto [region_start, region_end] = regions[region_index];
+			if (region_index == 1u) {
+				region_start = std::max(region_start, user_begin);
+				region_end   = std::min(region_end, user_end);
+			}
+			return std::pair {region_start, region_end};
+		};
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		constexpr uint64_t MinimumRegionSize = 0x1000000;
 		const auto         process           = GetCurrentProcess();
 		for (size_t region_index = first_region;
 		     region_index < last_region && region_index < regions.size(); ++region_index) {
-			const auto [guest_start, guest_end] = regions[region_index];
+			const auto [guest_start, guest_end] = region_bounds(region_index);
+			if (guest_start >= guest_end) continue;
 			auto next_addr = guest_start;
 			while (next_addr < guest_end) {
 				MEMORY_BASIC_INFORMATION info {};
@@ -992,7 +1011,8 @@ private:
 
 		for (size_t region_index = first_region;
 		     region_index < last_region && region_index < regions.size(); ++region_index) {
-			const auto [region_start, region_end] = regions[region_index];
+			const auto [region_start, region_end] = region_bounds(region_index);
+			if (region_start >= region_end) continue;
 			auto current = region_start;
 
 			for (const auto& [mapping_start, mapping_end]: occupied) {
@@ -1020,7 +1040,8 @@ private:
 #else
 		for (size_t region_index = first_region;
 		     region_index < last_region && region_index < regions.size(); ++region_index) {
-			const auto [start, end] = regions[region_index];
+			const auto [start, end] = region_bounds(region_index);
+			if (start >= end) continue;
 			int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
 #if defined(KYTY_LINKED_GUEST_ADDRESS_SPACE)
 			flags |= MAP_FIXED;

@@ -997,6 +997,9 @@ void ReserveGuestAddressSpace() {
 		return;
 	}
 	(void)g_guest_address_space->ReserveRemainingGuestRegions();
+	LOGF("\t guest address space: low user prefix 0x%016" PRIx64 "..0x%016" PRIx64
+	     " reserved before host GPU init\n",
+	     HOST_USER_MIN, HOST_USER_MIN + GuestUserPrefixSize);
 	EXIT_IF(!g_guest_address_space->SelfTest());
 	EXIT_IF(!SelfTestSub64SharedPlaceholderAlias());
 	g_guest_address_space_ready = true;
