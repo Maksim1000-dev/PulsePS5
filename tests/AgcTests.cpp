@@ -61,6 +61,20 @@ TEST(Agc, AcquireMemSetEnginePatchesOnlyEngineBit) {
 	EXPECT_EQ(dcb.dw, expected);
 }
 
+TEST(Agc, SetShRegistersDirectSizeIsTwelveBytesPerRegister) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using GetSize      = uint32_t(KYTY_SYSV_ABI*)(uint32_t);
+	const auto* symbol = symbols.Find({"yUBESvCCJ4I", "Agc", "Agc", Loader::SymbolType::Func});
+	ASSERT_NE(symbol, nullptr);
+	const auto get_size = reinterpret_cast<GetSize>(symbol->vaddr);
+	for (const auto [count, bytes]: {std::pair {0u, 0u}, std::pair {1u, 12u},
+	                                 std::pair {0x15555556u, 8u},
+	                                 std::pair {0xffffffffu, 0xfffffff4u}}) {
+		EXPECT_EQ(get_size(count), bytes) << count;
+	}
+}
+
 TEST(Agc, AcquireMemDbFlushIsGlobal) {
 	const auto* base = reinterpret_cast<const volatile void*>(0x12345600);
 	for (const auto [gcr, expected]: {std::pair {0x910au, 0x8101u}, std::pair {0x500bu, 0xc001u},
