@@ -50,6 +50,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("n2fD4A+pb+g", AgcCbSetShRegisterRangeDirect);
 	LIB_FUNC("bxGoVxpdSPQ", AgcCbSetShRegisterRangeDirectGetSize);
 	LIB_FUNC("UZbQjYAwwXM", AgcCbSetShRegistersDirect);
+	LIB_FUNC("yUBESvCCJ4I", AgcCbSetShRegistersDirectGetSize);
 	LIB_FUNC("03RZmELWWzw", AgcCbSetUcRegistersDirect);
 	LIB_FUNC("wr23dPKyWc0", AgcCbReleaseMem);
 	LIB_FUNC("hL7C0IRpWZI", AgcCbQueueEndOfPipeActionGetSize);
@@ -117,6 +118,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("C4l9fB17t8w", AgcDcbEventWriteGetSize);
 	LIB_FUNC("57labkp+rSQ", AgcDcbAcquireMem);
 	LIB_FUNC("-vnlTPPXPrw", AgcDcbAcquireMemGetSize);
+	LIB_FUNC("W0WEyog0f74", AgcAcquireMemSetEngine);
 	LIB_FUNC("oz6zQq1JwCE", AgcDcbAtomicMemGetSize);
 	LIB_FUNC("1rZSWUv1IRc", AgcDcbCopyData);
 	LIB_FUNC("b5u0Jzm8TF8", AgcDcbCopyDataGetSize);
