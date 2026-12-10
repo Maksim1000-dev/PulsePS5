@@ -4384,7 +4384,8 @@ private:
 			               memory.resource * 4u, handle, source)) {
 				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                       : ResourceKind::Buffer) &&
-				    memory.SupportsIndirectBufferLoad(op)) {
+				    (memory.SupportsIndirectBufferLoad(op) ||
+				     memory.SupportsIndirectBufferStore(op))) {
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 					return;
 				}
@@ -4394,7 +4395,7 @@ private:
 					     "buffer descriptor is not a valid runtime value (op={}, kind={}, "
 					     "bits={}, dwords={}, components={}, formatted={}, typed={}, idxen={}, "
 					     "offen={}); GPU-selected access requires a scalar, raw 8/16-bit, raw "
-					     "DWORD x1/x2/x3/x4, or formatted load",
+					     "DWORD x1/x2/x3/x4, or formatted load, or a raw 8/16/32-bit store",
 					     ValueOpcodeName(op), static_cast<int>(memory.kind), memory.data_bits,
 					     memory.data_dwords, memory.component_count, memory.formatted,
 					     memory.typed, memory.idxen, memory.offen));

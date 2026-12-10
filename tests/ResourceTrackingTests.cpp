@@ -6340,7 +6340,7 @@ void TestDynamicSrtReadRemainsExplicit() {
         "dynamic scalar read received the wrong resource usage");
 }
 
-void TestWritableDescriptorPhi() {
+void TestGpuSelectedWritableDescriptorPhi() {
   Fixture fixture;
   auto *left = fixture.block;
   auto *right = fixture.AddBlock();
@@ -6358,16 +6358,26 @@ void TestWritableDescriptorPhi() {
                                    MemoryFlags{0, 20}, merge);
   MemoryInfo memory;
   memory.kind = ResourceKind::Buffer;
+  const auto flags = fixture.AddMemory(memory, 20);
   fixture.Emit(ValueOpcode::StoreBufferU32,
                {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
-               fixture.AddMemory(memory, 20), merge);
+               flags, merge);
 
-  CheckFatal([&] { fixture.PlanAndTrack(); }, "not a valid runtime value",
-             "control-dependent writable descriptor phi was accepted");
-  Check(!fixture.program.resource_tracking_complete &&
-            fixture.program.info.buffers.empty() &&
+  // The page write log records whatever address the GPU actually selects, so a V# chosen by
+  // control flow no longer needs a host-bound owner.
+  fixture.PlanAndTrack();
+  Check(fixture.program.resource_tracking_complete,
+        "control-dependent writable descriptor lost resource tracking");
+  Check(fixture.program.memory_info[flags.index].kind ==
+            ResourceKind::IndirectBuffer,
+        "control-dependent writable descriptor did not become an indirect buffer");
+  CollectShaderInfo(fixture.program, {.compute = &fixture.compute_info});
+  Check(fixture.program.info.uses_dma &&
+            fixture.program.info.uses_bda_write,
+        "control-dependent writable descriptor did not request the writeback log");
+  Check(fixture.program.info.buffers.empty() &&
             fixture.program.descriptor_sources.empty(),
-        "control-dependent writable descriptor phi was not rejected transactionally");
+        "control-dependent writable descriptor was bound to a host resource");
 }
 
 void TestBoundedFormattedBufferStore() {
@@ -7049,6 +7059,50 @@ void TestGpuSelectedFormattedVectorFallback() {
   }
 }
 
+void TestGpuSelectedRawStoreFallback() {
+  struct Case {
+    ValueOpcode opcode;
+    uint32_t bits;
+    uint32_t components;
+  };
+  const std::array cases {
+      Case{ValueOpcode::StoreBufferU8, 8u, 1u},
+      Case{ValueOpcode::StoreBufferU16, 16u, 1u},
+      Case{ValueOpcode::StoreBufferU32, 32u, 1u},
+      Case{ValueOpcode::StoreBufferU32x2, 32u, 2u},
+      Case{ValueOpcode::StoreBufferU32x3, 32u, 3u},
+      Case{ValueOpcode::StoreBufferU32x4, 32u, 4u},
+  };
+  for (const auto& test : cases) {
+    Fixture f;
+    const auto group = f.Emit(ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)), Value(0u)});
+    const auto handle = f.Buffer({group, Value(1u), Value(2u), Value(3u)});
+    const auto flags = f.AddMemory({.kind = ResourceKind::Buffer,
+        .data_dwords = test.components, .data_bits = test.bits,
+        .component_count = test.components, .idxen = true}, 0x3a0u);
+    Value data = test.bits == 8u ? Value(uint8_t{42u})
+               : test.bits == 16u ? Value(uint16_t{0x1234u})
+               : Value(7u);
+    if (test.components == 2u) {
+      data = f.Emit(ValueOpcode::CompositeConstructU32x2, {Value(1u), Value(2u)});
+    } else if (test.components == 3u) {
+      data = f.Emit(ValueOpcode::CompositeConstructU32x3,
+                    {Value(1u), Value(2u), Value(3u)});
+    } else if (test.components == 4u) {
+      data = f.Emit(ValueOpcode::CompositeConstructU32x4,
+                    {Value(1u), Value(2u), Value(3u), Value(4u)});
+    }
+    f.Emit(test.opcode, {handle, Value(0u), Value(0u), Value(0u), data, Value(true)}, flags);
+    f.PlanAndTrack();
+    Check(f.program.memory_info[flags.index].kind == ResourceKind::IndirectBuffer,
+          "GPU-selected raw store did not become an indirect buffer");
+    CollectShaderInfo(f.program, {.compute = &f.compute_info});
+    Check(f.program.info.uses_dma && f.program.info.uses_bda_write,
+          "GPU-selected raw store did not request the writeback log");
+  }
+}
+
 void TestWorkgroupSelectedBufferRecords() {
   namespace Prospero = Libs::Graphics::Prospero;
   auto fixture = MakeBufferRecordFixture(1u, false, true, 0u, false, true);
@@ -7643,9 +7697,18 @@ void TestFiniteBufferSelection() {
   Check(MaterializeResources(plan, runtime, snapshot, specialization) && snapshot.buffers.size() == 5u,
         "finite buffer selection lost table roots after DCE or probed outside its domain");
   for (const auto variant : {Variant::WiderExec, Variant::Unbounded, Variant::Cycle, Variant::TooMany}) {
-    auto invalid = make(variant);
-    CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",
-               "finite buffer selection accepted an unproved EXEC or selector domain");
+    auto unspecialized = make(variant);
+    unspecialized->PlanAndTrack();
+    const auto fallback = ExtractResourcePlan(unspecialized->program);
+    Check(unspecialized->program.memory_info.back().kind == ResourceKind::IndirectBuffer &&
+              fallback.info.buffers.empty() &&
+              std::ranges::none_of(fallback.descriptor_sources, [](const auto& source) {
+                return source.indirect_descriptor.has_value();
+              }),
+          "unproved finite buffer selection specialized a descriptor domain");
+    CollectShaderInfo(unspecialized->program, {.compute = &unspecialized->compute_info});
+    Check(unspecialized->program.info.uses_dma && unspecialized->program.info.uses_bda_write,
+          "unproved finite buffer selection did not request the BDA write log");
   }
 }
 
@@ -7745,9 +7808,15 @@ void TestPackedScalarBufferSelection() {
   memory.words[19] |= 3u << 28u;
   Check(!materialize(), "indexed DWORD write accepted raw byte bounds");
   for (auto bad : {0u, 1u, 2u}) {
-    auto invalid = make(bad == 0u ? 28u : 24u, bad == 1u, bad == 2u ? 4u : 0u);
-    CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",
-               "packed selector accepted a cross-byte shift, leafless cycle, or indexed byte offset");
+    auto unspecialized = make(bad == 0u ? 28u : 24u, bad == 1u, bad == 2u ? 4u : 0u);
+    unspecialized->PlanAndTrack();
+    const auto fallback = ExtractResourcePlan(unspecialized->program);
+    Check(unspecialized->program.memory_info.back().kind == ResourceKind::IndirectBuffer &&
+              fallback.info.buffers.empty() &&
+              std::ranges::none_of(fallback.descriptor_sources, [](const auto& source) {
+                return source.indirect_descriptor.has_value();
+              }),
+          "packed selector specialized a cross-byte shift, leafless cycle, or indexed byte offset");
   }
   auto mixed = make(24u, false, 0u, true);
   mixed->PlanAndTrack();
@@ -8694,8 +8763,10 @@ void TestBoundedRelativeRegisterWrites() {
         {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
         fixture.AddMemory(memory, 0x3e8), exit);
     if (variant != Variant::Bounded) {
-      CheckFatal([&] { fixture.PlanAndTrack(); }, "not a valid runtime value",
-                 "relative register proof discarded a possible loop clobber");
+      fixture.PlanAndTrack();
+      Check(fixture.program.memory_info.back().kind == ResourceKind::IndirectBuffer &&
+                fixture.program.info.buffers.empty(),
+            "unproved relative write was specialized instead of using the BDA write log");
       continue;
     }
     fixture.PlanAndTrack();
@@ -9277,7 +9348,8 @@ void TestImageBindingAbi() {
             static_cast<uint32_t>(DescriptorBindingKind::FlattenedSrt) == 55u &&
             static_cast<uint32_t>(DescriptorBindingKind::ShaderData) == 56u &&
             static_cast<uint32_t>(DescriptorBindingKind::SharedMemory) == 57u &&
-            static_cast<uint32_t>(DescriptorBindingKind::Count) == 58u,
+            static_cast<uint32_t>(DescriptorBindingKind::BdaWriteLog) == 58u &&
+            static_cast<uint32_t>(DescriptorBindingKind::Count) == 59u,
         "native descriptor binding anchors changed");
 
   const std::array sampled_dimensions{
@@ -9545,7 +9617,7 @@ int main() {
     Run("SRT runtime", TestSrtFlatteningAndRuntimeMemoization);
     Run("scalar data control flow", TestScalarDataReadControlFlow);
     Run("dynamic SRT", TestDynamicSrtReadRemainsExplicit);
-    Run("writable descriptor phi", TestWritableDescriptorPhi);
+    Run("writable descriptor phi", TestGpuSelectedWritableDescriptorPhi);
     Run("bounded formatted buffer store", TestBoundedFormattedBufferStore);
     Run("bounded buffer records", [] {
       for (const uint32_t components : {0u, 2u, 3u, 4u}) TestBoundedBufferRecords(components);
@@ -9553,6 +9625,7 @@ int main() {
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
     Run("GPU-selected formatted vector fallback", TestGpuSelectedFormattedVectorFallback);
+    Run("GPU-selected raw store fallback", TestGpuSelectedRawStoreFallback);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);

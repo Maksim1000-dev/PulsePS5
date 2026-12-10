@@ -32,6 +32,9 @@ public:
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
+	static constexpr uint32_t BDA_WRITE_LOG_ENTRIES = 65536u;
+	static constexpr uint64_t BDA_WRITE_LOG_SIZE =
+	    (uint64_t {1} + BDA_WRITE_LOG_ENTRIES) * sizeof(uint32_t);
 	static constexpr uint64_t BDA_PAGETABLE_SIZE =
 	    CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
 
@@ -75,6 +78,11 @@ public:
 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
+	[[nodiscard]] Buffer* GetBdaWriteLogBuffer() noexcept { return &m_bda_write_log_buffer; }
+	// Shaders append pages they stored through a GPU-selected V#; the log is drained for CPU
+	// readback before any guest-visible synchronization point.
+	void NotifyBdaWriteLog() noexcept { m_bda_write_log_pending = true; }
+	void ProcessBdaWriteLog();
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
@@ -154,6 +162,9 @@ private:
 	FaultManager                                      m_fault_manager;
 	Buffer                                            m_gds_buffer;
 	Buffer                                            m_bda_pagetable_buffer;
+	Buffer                                            m_bda_write_log_buffer;
+	Buffer                                            m_bda_write_log_download;
+	bool                                              m_bda_write_log_pending = false;
 	Common::SlotVector<Buffer>                        m_slot_buffers;
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;
