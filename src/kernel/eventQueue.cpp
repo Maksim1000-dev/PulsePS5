@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <fmt/format.h>
 #include <list>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -405,11 +406,11 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 
 	EXIT_NOT_IMPLEMENTED(out == nullptr);
 
+	const auto timeout = timo == nullptr ? std::string("inf") : fmt::format("{}", *timo);
 	LOGF("\tEqueue wait: %s, caller = 0x%016" PRIx64 ", eq = 0x%016" PRIx64 ", ev = 0x%016" PRIx64
 	     ", num = %d, timo = %s, thread_id = %d\n",
 	     owner->GetName().c_str(), reinterpret_cast<uint64_t>(__builtin_return_address(0)),
-	     static_cast<uint64_t>(eq), reinterpret_cast<uint64_t>(ev), num,
-	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
+	     static_cast<uint64_t>(eq), reinterpret_cast<uint64_t>(ev), num, timeout.c_str(),
 	     Common::Thread::GetThreadIdUnique());
 
 	if (timo == nullptr) {

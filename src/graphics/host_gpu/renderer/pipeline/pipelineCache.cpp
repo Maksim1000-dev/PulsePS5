@@ -520,9 +520,11 @@ void PipelineCache::CheckpointDriverCache() {
 		return;
 	}
 	m_driver_cache_dirty = true;
-	if (const auto now = std::chrono::steady_clock::now(); now >= m_next_driver_cache_save) {
-		m_driver_cache_dirty     = false;
-		m_next_driver_cache_save = now + DriverCacheSaveInterval;
+	const auto now       = std::chrono::steady_clock::now();
+	if (++m_driver_cache_pending_creations >= 64 || now >= m_next_driver_cache_save) {
+		m_driver_cache_pending_creations = 0;
+		m_driver_cache_dirty             = false;
+		m_next_driver_cache_save         = now + DriverCacheSaveInterval;
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
 		m_store.Post([this] { WriteDriverCache(); });
 	}
@@ -1023,11 +1025,22 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
+	const auto pipeline_start = std::chrono::steady_clock::now();
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	}
+	const auto pipeline_ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pipeline_start)
+	        .count();
+	if (pipeline_ms >= 100.0) {
+		static std::atomic<uint32_t> slow_logs {0};
+		if (slow_logs.fetch_add(1, std::memory_order_relaxed) < 128) {
+			LOGF("Pipeline create slow: graphics %.1f ms vs=0x%016" PRIx64 " ps=0x%016" PRIx64 "\n",
+			     pipeline_ms, key.stage_ids[0], key.stage_ids[3]);
+		}
 	}
 	StorePipeline(key);
 	CheckpointDriverCache();
@@ -1050,11 +1063,22 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
+	const auto pipeline_start = std::chrono::steady_clock::now();
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+	}
+	const auto pipeline_ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pipeline_start)
+	        .count();
+	if (pipeline_ms >= 100.0) {
+		static std::atomic<uint32_t> slow_logs {0};
+		if (slow_logs.fetch_add(1, std::memory_order_relaxed) < 128) {
+			LOGF("Pipeline create slow: compute %.1f ms shader=0x%016" PRIx64 "\n", pipeline_ms,
+			     module.id);
+		}
 	}
 	CheckpointDriverCache();
 

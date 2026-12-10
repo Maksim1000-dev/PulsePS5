@@ -235,7 +235,41 @@ private:
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
+		std::chrono::steady_clock::time_point submit_time;
 	};
+
+	void LogStarvationLocked() {
+		if (m_requests.empty() && m_cpu_requests.empty()) {
+			m_last_starvation_log = {};
+			return;
+		}
+		const auto now      = std::chrono::steady_clock::now();
+		auto       oldest   = now;
+		size_t     reserved = 0;
+		size_t     ready    = 0;
+		size_t     presenting = 0;
+		for (const auto& r: m_requests) {
+			oldest = std::min(oldest, r.submit_time);
+			reserved += r.state == RequestState::Reserved;
+			ready += r.state == RequestState::Ready;
+			presenting += r.state == RequestState::Presenting;
+		}
+		for (const auto& r: m_cpu_requests) {
+			oldest = std::min(oldest, r.submit_time);
+		}
+		const auto age_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(now - oldest).count();
+		if (age_ms < 2000 ||
+		    (m_last_starvation_log.time_since_epoch().count() != 0 &&
+		     now - m_last_starvation_log < std::chrono::seconds(1))) {
+			return;
+		}
+		m_last_starvation_log = now;
+		LOGF("Flip starvation: requests=%zu reserved=%zu ready=%zu presenting=%zu cpu=%zu "
+		     "oldest_ms=%lld\n",
+		     m_requests.size(), reserved, ready, presenting, m_cpu_requests.size(),
+		     static_cast<long long>(age_ms));
+	}
 
 	Graphics::Presenter& m_presenter;
 	const uint32_t       m_width;
@@ -247,6 +281,7 @@ private:
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
 	uint64_t             m_next_request_id = 1;
+	std::chrono::steady_clock::time_point m_last_starvation_log {};
 };
 
 struct VideoOutDriver::Impl {
@@ -886,9 +921,10 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	r.generation = cfg.generation;
 	r.index      = index;
 	r.flip_arg   = flip_arg;
-	r.submit_ptc = LibKernel::KernelGetProcessTimeCounter();
-	r.source     = source;
-	r.state      = RequestState::Reserved;
+	r.submit_ptc  = LibKernel::KernelGetProcessTimeCounter();
+	r.source      = source;
+	r.state       = RequestState::Reserved;
+	r.submit_time = std::chrono::steady_clock::now();
 	if (cfg.slave_count != 0) {
 		for (auto* queue: {&m_requests, &m_cpu_requests}) {
 			for (auto& slave: *queue) {
@@ -1087,6 +1123,7 @@ bool FlipQueue::Flip() {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
+	LogStarvationLocked();
 	const auto owner = std::find_if(m_requests.begin(), m_requests.end(),
 	                               [](const auto& r) { return r.group == r.id; });
 	if (owner == m_requests.end()) {

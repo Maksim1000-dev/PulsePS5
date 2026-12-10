@@ -3616,9 +3616,25 @@ private:
 			return finish();
 		}
 		if (table_source.dword_count == 4u && !plan.split_offsets &&
-		    plan.selection_anchor != nullptr && SetExactTableMaximum(key, indirect)) {
-			indirect.table_scalar = true;
-			return finish();
+		    plan.selection_anchor != nullptr) {
+			auto exact = indirect;
+			if (SetExactTableMaximum(key, exact)) {
+				if (exact.key_count.IsEmpty() &&
+				    exact.table_maximum >= MaxIndirectDescriptorProbes &&
+				    std::ranges::all_of(handle.Uses(), [&](const Use& use) {
+					    const auto& inst   = *use.user;
+					    const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+					    return memory.SupportsIndirectBufferLoad(inst.GetOpcode()) ||
+					           memory.SupportsIndirectBufferStore(inst.GetOpcode());
+				    })) {
+					// A bounded V# table with more rows than materialization can probe stays a
+					// GPU-selected BDA buffer when the access has an unspecialized path.
+					return false;
+				}
+				indirect = std::move(exact);
+				indirect.table_scalar = true;
+				return finish();
+			}
 		}
 		DescriptorSource material_source;
 		if (!plan.split_offsets && MatchScalarMaterialKey(key, indirect, material_source, true)) {
@@ -4384,7 +4400,8 @@ private:
 			               memory.resource * 4u, handle, source)) {
 				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                       : ResourceKind::Buffer) &&
-				    memory.SupportsIndirectBufferLoad(op)) {
+				    (memory.SupportsIndirectBufferLoad(op) ||
+				     memory.SupportsIndirectBufferStore(op))) {
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 					return;
 				}
@@ -4394,7 +4411,7 @@ private:
 					     "buffer descriptor is not a valid runtime value (op={}, kind={}, "
 					     "bits={}, dwords={}, components={}, formatted={}, typed={}, idxen={}, "
 					     "offen={}); GPU-selected access requires a scalar, raw 8/16-bit, raw "
-					     "DWORD x1/x2/x3/x4, or formatted load",
+					     "DWORD x1/x2/x3/x4, or formatted load, or a raw 8/16/32-bit store",
 					     ValueOpcodeName(op), static_cast<int>(memory.kind), memory.data_bits,
 					     memory.data_dwords, memory.component_count, memory.formatted,
 					     memory.typed, memory.idxen, memory.offen));

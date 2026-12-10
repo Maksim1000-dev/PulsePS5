@@ -96,6 +96,19 @@ struct MemoryInfo {
 		        opcode == ValueOpcode::LoadBufferU32x4);
 	}
 
+	// Raw stores through a GPU-selected V# use the same page-table machinery as loads. Formatted
+	// indirect stores stay unsupported until their per-component selectors have a writeback path.
+	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
+		if (typed || formatted) return false;
+		if (data_bits == 8u) return opcode == ValueOpcode::StoreBufferU8;
+		if (data_bits == 16u) return opcode == ValueOpcode::StoreBufferU16;
+		return data_bits == 32u &&
+		       (opcode == ValueOpcode::StoreBufferU32 ||
+		        opcode == ValueOpcode::StoreBufferU32x2 ||
+		        opcode == ValueOpcode::StoreBufferU32x3 ||
+		        opcode == ValueOpcode::StoreBufferU32x4);
+	}
+
 	bool operator==(const MemoryInfo& other) const = default;
 };
 
@@ -356,11 +369,13 @@ enum class DescriptorBindingKind : uint32_t {
 	FlattenedSrt,
 	ShaderData,
 	SharedMemory,
+	// Page indices written by indirect buffer stores, drained by the renderer for CPU readback.
+	BdaWriteLog,
 	Count,
 };
 
 static_assert(static_cast<uint32_t>(DescriptorBindingKind::Samplers) == 51u);
-static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 58u);
+static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 59u);
 
 struct PushData {
 	static constexpr uint32_t DwordCount = 32;
@@ -548,6 +563,7 @@ struct ShaderInfo {
 	int32_t                          instance_offset_sgpr = -1;
 	bool                            has_bitwise_xor               = false;
 	bool                            uses_dma                      = false;
+	bool                            uses_bda_write                = false;
 	bool                            uses_swizzle                  = false;
 	bool                            uses_lds                      = false;
 	bool                            uses_gds                      = false;

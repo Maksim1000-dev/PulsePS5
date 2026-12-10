@@ -34,6 +34,7 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -622,6 +623,35 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+static void PrintGuestSymbol(uint64_t addr) {
+	auto* linker = Common::Singleton<RuntimeLinker>::Instance();
+	if (linker == nullptr) {
+		return;
+	}
+	auto* program = linker->FindProgramByAddr(addr);
+	if (program == nullptr) {
+		return;
+	}
+	const auto name = Common::PathToString(program->file_name.filename());
+	std::printf(" (%s+0x%016" PRIx64 ")", name.c_str(), addr - program->base_vaddr);
+}
+
+static void PrintReadableQwords(const char* label, uint64_t addr, int words) {
+	if (addr == 0 || words <= 0 || !IsReadableRange(addr, sizeof(uint64_t))) {
+		return;
+	}
+	std::printf("%s [0x%016" PRIx64 "]:", label, addr);
+	for (int i = 0; i < words; i++) {
+		const auto at = addr + static_cast<uint64_t>(i) * sizeof(uint64_t);
+		if (!IsReadableRange(at, sizeof(uint64_t))) {
+			break;
+		}
+		const auto value = *reinterpret_cast<const uint64_t*>(at);
+		std::printf(" %016" PRIx64, value);
+	}
+	std::printf("\n");
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -671,6 +701,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		std::printf("--- Guest fault context ---\n");
 		std::printf("thread: %s\n", thread_name);
+		std::printf("pc=0x%016" PRIx64, info->exception_address);
+		PrintGuestSymbol(info->exception_address);
+		std::printf("\n");
 		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
@@ -685,14 +718,58 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
 			}
 			std::printf("\n");
+			const auto* at = reinterpret_cast<const uint8_t*>(info->exception_address);
+			if (IsReadableRange(info->exception_address, 12) && at[0] == 0xc7u && at[1] == 0x04u &&
+			    at[2] == 0x25u && at[3] == 0 && at[4] == 0 && at[5] == 0 && at[6] == 0 &&
+			    at[11] == 0xc3u) {
+				uint32_t marker = 0;
+				std::memcpy(&marker, at + 7, sizeof(marker));
+				std::printf("guest trap: mov dword ptr [0], 0x%08x; ret (abort marker)\n", marker);
+			}
 		}
-		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
-			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
+		if (IsReadableRange(info->rsp, sizeof(uint64_t))) {
 			std::printf("stack:");
 			for (int i = 0; i < 32; i++) {
-				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
+				const auto at = info->rsp + static_cast<uint64_t>(i) * sizeof(uint64_t);
+				if (!IsReadableRange(at, sizeof(uint64_t))) {
+					break;
+				}
+				const auto value = *reinterpret_cast<const uint64_t*>(at);
+				std::printf("\n [%02d] %016" PRIx64, i, value);
+				PrintGuestSymbol(value);
 			}
 			std::printf("\n");
+		}
+		void*      frames[32] = {};
+		const auto depth      = WalkGuestStack(info->rbp, info->rsp, frames, 32);
+		if (depth != 0) {
+			std::printf("rbp backtrace:");
+			for (int i = 0; i < depth; i++) {
+				const auto addr = reinterpret_cast<uint64_t>(frames[i]);
+				std::printf("\n [%02d] %016" PRIx64, i, addr);
+				PrintGuestSymbol(addr);
+			}
+			std::printf("\n");
+		}
+		uint64_t dumped[7] = {};
+		size_t   dumped_count = 0;
+		const std::pair<const char*, uint64_t> registers[] {
+		    {"r14", info->r14}, {"rbx", info->rbx}, {"r12", info->r12}, {"r13", info->r13},
+		    {"r15", info->r15}, {"rdi", info->rdi}, {"rsi", info->rsi},
+		};
+		for (const auto& [name, value]: registers) {
+			if (value == 0) {
+				continue;
+			}
+			bool seen = false;
+			for (size_t i = 0; i < dumped_count; i++) {
+				seen |= dumped[i] == value;
+			}
+			if (seen) {
+				continue;
+			}
+			dumped[dumped_count++] = value;
+			PrintReadableQwords(name, value, 4);
 		}
 		std::fflush(stdout);
 	}
