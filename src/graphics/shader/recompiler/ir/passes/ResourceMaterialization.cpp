@@ -14,12 +14,27 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
 
-constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
+constexpr uint64_t AddressMask                   = 0x0000ffffffffffffull;
+// Dense bounded descriptor tables index their candidate map directly; this only bounds the
+// host-side snapshot and upload for a large V# table with an exact key maximum.
+constexpr uint64_t MaxIndirectTableCandidates    = 1u << 20u;
+
+struct DescriptorValueHash {
+	size_t operator()(const DescriptorValue& value) const noexcept {
+		uint64_t hash = 0xcbf29ce484222325ull ^ value.dword_count;
+		for (uint32_t i = 0; i < value.dword_count && i < value.dwords.size(); ++i) {
+			hash ^= value.dwords[i];
+			hash *= 0x100000001b3ull;
+		}
+		return static_cast<size_t>(hash);
+	}
+};
 
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
@@ -571,8 +586,21 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	auto& byte_offsets = program.material_keys;
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
+	bool use_candidate_index = false;
+	std::unordered_map<DescriptorValue, uint32_t, DescriptorValueHash> candidate_ordinals;
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
 		if (candidate == descriptors[resource_index]) return 0u;
+		if (use_candidate_index) {
+			if (const auto found = candidate_ordinals.find(candidate); found != candidate_ordinals.end())
+				return found->second;
+			const auto ordinal = static_cast<uint32_t>(descriptors.size() - children_begin + 1u);
+			descriptors.push_back(candidate);
+			candidate_ordinals.emplace(candidate, ordinal);
+			auto child = root_resource;
+			child.indirect_root = resource_index;
+			specializations.push_back(child);
+			return ordinal;
+		}
 		const auto found = std::find(descriptors.begin() + children_begin, descriptors.end(), candidate);
 		const auto ordinal = static_cast<uint32_t>(found - descriptors.begin() - children_begin + 1u);
 		if (found == descriptors.end()) {
@@ -679,6 +707,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if (!indirect.key_count.IsEmpty()) {
 				uint32_t key_count = 0u;
 				if (!EvaluateIndirectCount(program, indirect, runtime, key_count)) return false;
+				if (key_count > MaxIndirectDescriptorProbes)
+					return failed("candidate count",
+					    fmt::format("rows={} limit={}", key_count, MaxIndirectDescriptorProbes));
 				domain = std::min(domain, uint64_t {key_count});
 			}
 			if (indexed_pointer &&
@@ -727,8 +758,13 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					return true;
 				}
 			}
-			if (child_count == 0u || (!image_heap && count * child_count > MaxIndirectDescriptorProbes))
-				return failed("candidate count", fmt::format("rows={} limit={}", count, MaxIndirectDescriptorProbes));
+			const bool exact_rows = indirect.table_maximum && indirect.key_count.IsEmpty();
+			const bool large_exact = exact_rows &&
+			    std::is_same_v<Specialization, ResourceSpecialization::Buffer>;
+			const auto candidate_limit = large_exact ? MaxIndirectTableCandidates
+			                                         : uint64_t {MaxIndirectDescriptorProbes};
+			if (child_count == 0u || (!image_heap && count * child_count > candidate_limit))
+				return failed("candidate count", fmt::format("rows={} limit={}", count, candidate_limit));
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
 			auto& heap_words = program.material_keys;
@@ -739,40 +775,69 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			const auto mapping_offset = snapshot.flattened_srt.size();
 			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
-			for (uint32_t word = 0; word < count; ++word) {
-				const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
-				uint64_t pointer_base = 0u;
-				if (pointer != nullptr) {
-					std::array<uint32_t, 2> address {};
-					if (!ReadScalarTable(table_base, table_size, table_offset, runtime, address))
-						return read_failed("parent pointer read", word, 0u, table_base, table_offset, sizeof(address));
-					pointer_base = (uint64_t {address[1]} << 32u) | address[0];
-				}
-				for (uint32_t child = 0; child < child_count; ++child) {
+			if (!image_heap)
+				snapshot.flattened_srt.reserve(
+				    mapping_offset + 1u + static_cast<size_t>(count * child_count));
+			use_candidate_index = !image_heap && count > 4096u;
+			if (use_candidate_index)
+				candidate_ordinals.reserve(std::min<size_t>(static_cast<size_t>(count), 1u << 16u));
+			if (!image_heap && pointer == nullptr && count > 4096u && affine &&
+			    step == descriptor_bytes && (first & 3u) == 0u) {
+				const auto total_words = static_cast<size_t>(count * read_dwords);
+				std::vector<uint32_t> bulk(total_words);
+				if (!ReadScalarTable(table_base, table_size, first, runtime, bulk))
+					return read_failed("table descriptor read", 0u, 0u, table_base, first,
+					    total_words * sizeof(uint32_t));
+				for (uint32_t word = 0; word < count; ++word) {
+					const auto table_offset = first + uint64_t {word} * step;
 					DescriptorValue candidate {.dword_count = dword_count};
-					if (pointer != nullptr) {
-						if (!ReadScalarTable(pointer_base, UINT64_MAX,
-						        uint64_t {child} * pointer->stride + pointer->offset, runtime,
-						        std::span(candidate.dwords).first(read_dwords)))
-							return read_failed("child descriptor read", word, child, pointer_base,
-							    uint64_t {child} * pointer->stride + pointer->offset, descriptor_bytes);
-					} else if (!image_heap) {
-						if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
-						                     std::span(candidate.dwords).first(read_dwords))) return false;
-					} else {
-						const auto table_word = table_offset / 4u;
-						std::copy_n(heap_words.begin() + table_word,
-						            std::min<size_t>(read_dwords, heap_words.size() - table_word),
-						            candidate.dwords.begin());
-					}
+					std::copy_n(bulk.begin() + static_cast<size_t>(word) * read_dwords,
+					            read_dwords, candidate.dwords.begin());
 					if (!normalize(candidate))
 						return normalization_failed(table_offset, word, step,
 						                            indirect.table_maximum ? "key" : "probe");
 					const auto ordinal = intern_candidate(candidate);
 					if (ordinal == 0u) continue;
-					const auto mapping_word = image_heap ? table_offset / 4u : word * child_count + child;
+					const auto mapping_word = static_cast<size_t>(word) * child_count;
 					snapshot.flattened_srt.resize(mapping_offset + 2u + mapping_word, 0u);
 					snapshot.flattened_srt[mapping_offset + 1u + mapping_word] = ordinal;
+				}
+			} else {
+				for (uint32_t word = 0; word < count; ++word) {
+					const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
+					uint64_t pointer_base = 0u;
+					if (pointer != nullptr) {
+						std::array<uint32_t, 2> address {};
+						if (!ReadScalarTable(table_base, table_size, table_offset, runtime, address))
+							return read_failed("parent pointer read", word, 0u, table_base, table_offset, sizeof(address));
+						pointer_base = (uint64_t {address[1]} << 32u) | address[0];
+					}
+					for (uint32_t child = 0; child < child_count; ++child) {
+						DescriptorValue candidate {.dword_count = dword_count};
+						if (pointer != nullptr) {
+							if (!ReadScalarTable(pointer_base, UINT64_MAX,
+							        uint64_t {child} * pointer->stride + pointer->offset, runtime,
+							        std::span(candidate.dwords).first(read_dwords)))
+								return read_failed("child descriptor read", word, child, pointer_base,
+								    uint64_t {child} * pointer->stride + pointer->offset, descriptor_bytes);
+						} else if (!image_heap) {
+							if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
+							                     std::span(candidate.dwords).first(read_dwords))) return false;
+						} else {
+							const auto table_word = table_offset / 4u;
+							std::copy_n(heap_words.begin() + table_word,
+							            std::min<size_t>(read_dwords, heap_words.size() - table_word),
+							            candidate.dwords.begin());
+						}
+						if (!normalize(candidate))
+							return normalization_failed(table_offset, word, step,
+							                            indirect.table_maximum ? "key" : "probe");
+						const auto ordinal = intern_candidate(candidate);
+						if (ordinal == 0u) continue;
+						const auto mapping_word = image_heap ? table_offset / 4u : word * child_count + child;
+						snapshot.flattened_srt.resize(mapping_offset + 2u + mapping_word, 0u);
+						snapshot.flattened_srt[mapping_offset + 1u + mapping_word] = ordinal;
+					}
 				}
 			}
 
