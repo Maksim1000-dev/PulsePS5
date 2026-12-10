@@ -242,6 +242,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
+      m_bda_write_log_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
+                             BDA_WRITE_LOG_SIZE),
+      m_bda_write_log_download(graphics, scheduler, MemoryUsage::Download, 0, AllFlags,
+                               BDA_WRITE_LOG_SIZE),
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
@@ -252,8 +256,14 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
+	SetVulkanObjectNameF(m_graphics.device, m_bda_write_log_buffer.Handle(),
+	                     "BDA Write Log Buffer");
+	std::memset(m_bda_write_log_download.Mapped().data(), 0,
+	            static_cast<size_t>(m_bda_write_log_download.Size()));
+	m_bda_write_log_download.Flush(0, m_bda_write_log_download.Size());
 	m_scheduler.BeginCommand();
-	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
+	for (auto* buffer: {&m_bda_pagetable_buffer, &m_bda_write_log_buffer,
+	                   m_fault_manager.GetFaultBuffer()}) {
 		buffer->Fill(0, buffer->Size(), 0);
 	}
 	const auto null_id =
@@ -774,6 +784,113 @@ void BufferCache::RunGarbageCollector() {
 
 void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
+}
+
+void BufferCache::ProcessBdaWriteLog() {
+	if (!m_bda_write_log_pending || !m_scheduler.Active()) {
+		return;
+	}
+	m_bda_write_log_pending = false;
+
+	// Draining waits for the submitted stores, then copies the log out and clears its counter.
+	m_scheduler.Finish();
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	auto native = command.Handle();
+
+	vk::BufferMemoryBarrier2 barrier {};
+	barrier.buffer              = m_bda_write_log_buffer.Handle();
+	barrier.offset              = 0;
+	barrier.size                = m_bda_write_log_buffer.Size();
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	vk::DependencyInfo dependency {};
+	dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
+	dependency.bufferMemoryBarrierCount = 1;
+	dependency.pBufferMemoryBarriers    = &barrier;
+
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+	native.pipelineBarrier2(dependency);
+	const vk::BufferCopy copy {0, 0, m_bda_write_log_buffer.Size()};
+	native.copyBuffer(m_bda_write_log_buffer.Handle(), m_bda_write_log_download.Handle(), 1,
+	                  &copy);
+
+	// Clear the counter after the copy so later dispatches start a fresh batch.
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	native.pipelineBarrier2(dependency);
+	native.fillBuffer(m_bda_write_log_buffer.Handle(), 0, sizeof(uint32_t), 0);
+
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eShaderWrite;
+	native.pipelineBarrier2(dependency);
+	barrier.buffer        = m_bda_write_log_download.Handle();
+	barrier.size          = m_bda_write_log_download.Size();
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+	barrier.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	native.pipelineBarrier2(dependency);
+
+	const auto tick = m_scheduler.CurrentTick();
+	m_scheduler.Wait(tick);
+	m_scheduler.WaitPriorityOperations(tick);
+
+	m_bda_write_log_download.Invalidate(0, m_bda_write_log_download.Size());
+	const auto* words =
+	    reinterpret_cast<const uint32_t*>(m_bda_write_log_download.Mapped().data());
+	const auto count = words[0];
+	if (count > BDA_WRITE_LOG_ENTRIES) {
+		LOGF("Warning: BDA write log overflow (%" PRIu32 " > %" PRIu32
+		     "); marking every cached buffer GPU-dirty\n",
+		     count, BDA_WRITE_LOG_ENTRIES);
+		for (const auto& [vaddr, id]: m_buffers) {
+			(void)vaddr;
+			auto& buffer = m_slot_buffers[id];
+			m_memory_tracker.ForEachUploadRange(
+			    buffer.CpuAddress(), buffer.Size(), true,
+			    [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+			m_gpu_modified_ranges.Add(buffer.CpuAddress(), buffer.Size());
+		}
+		return;
+	}
+
+	// A drain can repeat a page many times, and neighbouring pages can belong to different
+	// buffers, so dedupe them and resolve the owner of every page separately.
+	std::vector<uint64_t> pages;
+	pages.reserve(count);
+	for (uint32_t index = 0; index < count; ++index) {
+		const auto page = words[index + 1u];
+		if (page >= CACHING_NUMPAGES) {
+			continue;
+		}
+		const auto address = GuestAddress(uint64_t {page} << CACHING_PAGEBITS);
+		if (!GuestRange {address, CACHING_PAGESIZE}.Valid()) {
+			continue;
+		}
+		pages.push_back(address);
+	}
+	std::ranges::sort(pages);
+	pages.erase(std::ranges::unique(pages).begin(), pages.end());
+	for (const auto begin: pages) {
+		const auto* owner = m_page_table.Find(begin >> PageTable::kPageBits);
+		if (owner == nullptr || !*owner) {
+			continue;
+		}
+		auto& buffer = m_slot_buffers[*owner];
+		if (!buffer.IsInBounds(begin, CACHING_PAGESIZE)) {
+			continue;
+		}
+		TouchBuffer(buffer);
+		m_memory_tracker.ForEachUploadRange(
+		    begin, CACHING_PAGESIZE, true, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+		m_gpu_modified_ranges.Add(begin, CACHING_PAGESIZE);
+	}
 }
 
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {

@@ -939,6 +939,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// A GL2 writeback makes GPU writes CPU-visible even without a signal.
 	if (gl2_writeback) {
 		WriteBackImages();
+		m_renderer.GetBufferCache().ProcessBdaWriteLog();
 	}
 	if (data_sel == 0 && !interrupt) {
 		return;
@@ -946,6 +947,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
+	// Pages written through a GPU-selected V# are only known at execution time; publish them
+	// before a label or interrupt can expose the memory to the guest.
+	m_renderer.GetBufferCache().ProcessBdaWriteLog();
 
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and

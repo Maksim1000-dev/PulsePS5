@@ -257,6 +257,7 @@ void DefineDescriptors(EmitterState& state) {
 	    info.uses_lds && state.lds_storage_class == spv::StorageClassStorageBuffer;
 	counts[static_cast<size_t>(Kind::BdaPagetable)] = info.uses_dma;
 	counts[static_cast<size_t>(Kind::FaultBuffer)] = info.uses_dma;
+	counts[static_cast<size_t>(Kind::BdaWriteLog)] = info.uses_bda_write;
 	counts[static_cast<size_t>(Kind::FlattenedSrt)] = info.uses_flattened_srt;
 	bindings.memory_offset_dword = static_cast<uint32_t>(info.user_data_registers.size());
 	if (info.uses_dispatch_threads) {
@@ -325,6 +326,10 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::FaultBuffer:
 				state.fault_buffer_variable =
 				    Define(StorageBufferType(state, state.storage_buffers[2]), "fault_buffer");
+				break;
+			case IR::DescriptorBindingKind::BdaWriteLog:
+				state.bda_write_log_variable =
+				    Define(StorageBufferType(state, state.storage_buffers[2]), "bda_write_log");
 				break;
 			case IR::DescriptorBindingKind::ShaderData:
 				state.shader_data_storage_variable =

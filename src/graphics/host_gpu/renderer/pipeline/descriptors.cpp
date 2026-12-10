@@ -59,6 +59,7 @@ vk::DescriptorType NativeDescriptorType(BindingKind kind) {
 		case BindingKind::Gds:
 		case BindingKind::BdaPagetable:
 		case BindingKind::FaultBuffer:
+		case BindingKind::BdaWriteLog:
 		case BindingKind::FlattenedSrt:
 		case BindingKind::ShaderData:
 		case BindingKind::SharedMemory: return vk::DescriptorType::eStorageBuffer;
@@ -1055,7 +1056,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	m_descriptor_images.resize(image_descriptor_count);
 	m_descriptor_writes.clear();
 	size_t image_cursor = 0;
-	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
+	std::array<vk::DescriptorBufferInfo, 3> address_buffers;
 
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = prepared->runtime->module->info;
@@ -1131,12 +1132,20 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						write.pBufferInfo = descriptors.buffers.data();
 						break;
 					case BindingKind::BdaPagetable:
-					case BindingKind::FaultBuffer: {
+					case BindingKind::FaultBuffer:
+					case BindingKind::BdaWriteLog: {
 						auto& cache = m_context.GetBufferCache();
+						if (kind == BindingKind::BdaWriteLog) {
+							cache.NotifyBdaWriteLog();
+						}
 						const auto* bda_buffer = kind == BindingKind::BdaPagetable
 						                             ? cache.GetBdaPageTableBuffer()
-						                             : cache.GetFaultBuffer();
-						auto& view = address_buffers[kind == BindingKind::FaultBuffer];
+						                         : kind == BindingKind::FaultBuffer
+						                             ? cache.GetFaultBuffer()
+						                             : cache.GetBdaWriteLogBuffer();
+						auto& view = address_buffers[kind == BindingKind::BdaPagetable
+						                                 ? 0
+						                                 : kind == BindingKind::FaultBuffer ? 1 : 2];
 						view = {bda_buffer->Handle(), 0, bda_buffer->Size()};
 						write.pBufferInfo = &view;
 						break;

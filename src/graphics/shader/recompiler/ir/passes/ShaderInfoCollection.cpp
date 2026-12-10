@@ -332,6 +332,7 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		if (buffer_access != BufferAccess::None) {
 			if (kind == ResourceKind::IndirectBuffer) {
 				info.uses_dma = true;
+				info.uses_bda_write |= buffer_access == BufferAccess::Write;
 				info.subgroup_local_invocation_id |= op != ValueOpcode::ReadConstBuffer;
 			}
 			if (kind == ResourceKind::Buffer) {
@@ -586,7 +587,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	for (auto& buffer: info.buffers) buffer.live = false;
 	info.has_bitwise_xor = info.uses_lds = info.uses_gds = info.uses_flattened_srt =
 	    info.uses_dispatch_threads = info.uses_swizzle = info.uses_dma = info.uses_device_address =
-	        false;
+	    info.uses_bda_write = false;
 	info.bvh = info.ray_query = info.subgroup_ballot = info.subgroup_vote = info.subgroup_barrier =
 	    info.subgroup_shuffle = info.subgroup_arithmetic = info.helper_invocation =
 	    info.subgroup_local_invocation_id = info.compute_derivatives = info.image_gather_extended =
