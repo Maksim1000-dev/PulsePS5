@@ -15,9 +15,11 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -26,6 +28,8 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -199,14 +203,26 @@ public:
 		bool                    uses_image_heap       = false;
 	};
 
+	// A graphics pipeline built on the worker, with its own copies of the stages it names.
+	struct DeferredGraphicsPipeline {
+		GraphicsPipelineKey         key;
+		std::array<ShaderModule, 4> modules;
+		std::array<bool, 4>         present {};
+	};
+
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
+	// Blocks while the pipeline is built, for callers that cannot skip their work.
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
+	// Null while a missing pipeline is being built on the creation worker; the draw is skipped
+	// so the command processor keeps presenting flips and running guest submissions.
+	Pipeline* TryGetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                                 const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 	[[nodiscard]] bool IsShaderQuarantined(uint64_t shader_hash) const {
 		return m_shader_quarantine.Contains(shader_hash);
@@ -270,6 +286,15 @@ private:
 	ShaderQuarantine                                                           m_shader_quarantine;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
+	// Pipelines missing on the draw path are built here and merged by the command processor.
+	std::mutex                                                       m_deferred_mutex;
+	std::condition_variable                                          m_deferred_ready;
+	std::deque<DeferredGraphicsPipeline>                            m_deferred_jobs;
+	std::vector<std::pair<GraphicsPipelineKey, Pipeline>>           m_deferred_done;
+	std::atomic_bool                                                 m_deferred_done_pending {false};
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_deferred_pending;
+	bool                                                             m_deferred_stop = false;
+	std::jthread                                                     m_deferred_thread;
 
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
@@ -282,6 +307,13 @@ private:
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
 	void WriteDriverCache() const;
+	void BuildGraphicsPipelineKey(const CommandBuffer& command, const DrawRenderState& state,
+	                              const DrawTargets&                      targets,
+	                              GraphicsPipelineKey&                   key,
+	                              std::array<const ShaderModule*, 4>&    stages) const;
+	void DeferredPipelineLoop();
+	void DrainDeferredGraphicsPipelines();
+	void StopDeferredPipelineWorker();
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path);

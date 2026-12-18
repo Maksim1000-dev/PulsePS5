@@ -1206,7 +1206,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
-	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	// A missing pipeline is built on the worker; skipping this draw keeps the command
+	// processor free to finish submissions and present flips instead of blocking for seconds.
+	auto* pipeline_ptr =
+	    m_context.GetPipelineCache().TryGetGraphicsPipeline(buffer, state, m_targets);
+	if (pipeline_ptr == nullptr) {
+		return;
+	}
+	auto& pipeline = *pipeline_ptr;
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);

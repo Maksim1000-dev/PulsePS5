@@ -419,6 +419,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
 	WarmUp(shader_store);
+	m_deferred_thread = std::jthread([this] { DeferredPipelineLoop(); });
 }
 
 PipelineCache::~PipelineCache() {
@@ -531,6 +532,7 @@ void PipelineCache::CheckpointDriverCache() {
 }
 
 void PipelineCache::Save() {
+	StopDeferredPipelineWorker();
 	m_store.Finish();
 	if (m_driver_cache_dirty) {
 		m_driver_cache_dirty = false;
@@ -842,19 +844,20 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	return module;
 }
 
-PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
-                                                            const DrawRenderState& state,
-                                                            const DrawTargets&     targets) {
+void PipelineCache::BuildGraphicsPipelineKey(const CommandBuffer& command,
+                                             const DrawRenderState& state,
+                                             const DrawTargets& targets,
+                                             GraphicsPipelineKey& key,
+                                             std::array<const ShaderModule*, 4>& stages) const {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
 	const auto& ps_input_info = state.ps_input_info;
 	const auto& vs_input_info = vertex_info.front();
-	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
 
 	const bool ps_active    = state.ps_active;
 	const bool tessellation = vertex_info.size() == 3;
-	std::array<const ShaderModule*, 4> stages {};
+	stages.fill(nullptr);
 	for (uint32_t i = 0; i < vertex_info.size(); i++) {
 		stages[i] = vertex_info[i].stage.module;
 	}
@@ -868,7 +871,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 
 	const HW::ModeControl& mc = ctx.GetModeControl();
 
-	GraphicsPipelineKey key {};
+	key = {};
 	for (uint32_t i = 0; i < stages.size(); i++) {
 		if (stages[i] != nullptr) {
 			key.stage_ids[i] = stages[i]->id;
@@ -1011,6 +1014,17 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			};
 		}
 	}
+}
+
+PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer& command,
+                                                             const DrawRenderState& state,
+                                                             const DrawTargets& targets) {
+	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
+	DrainDeferredGraphicsPipelines();
+
+	GraphicsPipelineKey                 key {};
+	std::array<const ShaderModule*, 4> stages {};
+	BuildGraphicsPipelineKey(command, state, targets, key, stages);
 
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
@@ -1019,9 +1033,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	}
 
 	if (graphics_debug_dump_enabled()) {
-		ShaderDbgDumpInputInfo(vs_input_info);
-		if (ps_active) {
-			ShaderDbgDumpInputInfo(ps_input_info);
+		ShaderDbgDumpInputInfo(state.VertexStages().front());
+		if (state.ps_active) {
+			ShaderDbgDumpInputInfo(state.ps_input_info);
 		}
 	}
 
@@ -1046,6 +1060,128 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	CheckpointDriverCache();
 
 	return pipeline;
+}
+
+PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(const CommandBuffer& command,
+                                                               const DrawRenderState& state,
+                                                               const DrawTargets& targets) {
+	KYTY_PROFILER_BLOCK("PipelineCache::GetPipeline(Gfx)", profiler::colors::DeepOrangeA200);
+	DrainDeferredGraphicsPipelines();
+
+	GraphicsPipelineKey                 key {};
+	std::array<const ShaderModule*, 4> stages {};
+	BuildGraphicsPipelineKey(command, state, targets, key, stages);
+
+	const auto found = m_graphics_pipelines.find(key);
+	if (found != m_graphics_pipelines.end()) {
+		return &found->second;
+	}
+	if (m_deferred_pending.contains(key)) {
+		return nullptr;
+	}
+
+	DeferredGraphicsPipeline job {};
+	job.key = key;
+	for (size_t i = 0; i < stages.size(); i++) {
+		if (stages[i] != nullptr) {
+			job.modules[i] = *stages[i];
+			job.present[i] = true;
+		}
+	}
+	m_deferred_pending.emplace(key);
+	StorePipeline(key);
+	{
+		std::lock_guard lock(m_deferred_mutex);
+		m_deferred_jobs.push_back(std::move(job));
+	}
+	m_deferred_ready.notify_one();
+	static std::atomic_bool deferred_logged {false};
+	if (!deferred_logged.exchange(true, std::memory_order_relaxed)) {
+		LOGF("Pipeline create deferred: draw skipped while the worker builds vs=0x%016" PRIx64
+		     " ps=0x%016" PRIx64 "\n",
+		     key.stage_ids[0], key.stage_ids[3]);
+	}
+	return nullptr;
+}
+
+void PipelineCache::DeferredPipelineLoop() {
+	for (;;) {
+		DeferredGraphicsPipeline job {};
+		{
+			std::unique_lock lock(m_deferred_mutex);
+			m_deferred_ready.wait(lock, [this] {
+				return m_deferred_stop || !m_deferred_jobs.empty();
+			});
+			if (m_deferred_stop) {
+				return;
+			}
+			job = std::move(m_deferred_jobs.front());
+			m_deferred_jobs.pop_front();
+		}
+
+		std::array<const ShaderModule*, 4> stages {};
+		for (size_t i = 0; i < stages.size(); i++) {
+			if (job.present[i]) {
+				stages[i] = &job.modules[i];
+			}
+		}
+
+		Pipeline   pipeline {};
+		const auto start = std::chrono::steady_clock::now();
+		CreatePipelineInternal(m_graphics, pipeline, job.key, stages, m_driver_cache);
+		const auto pipeline_ms =
+		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+		        .count();
+		if (pipeline_ms >= 100.0) {
+			static std::atomic<uint32_t> slow_logs {0};
+			if (slow_logs.fetch_add(1, std::memory_order_relaxed) < 128) {
+				LOGF("Pipeline create slow: graphics %.1f ms async vs=0x%016" PRIx64
+				     " ps=0x%016" PRIx64 "\n",
+				     pipeline_ms, job.key.stage_ids[0], job.key.stage_ids[3]);
+			}
+		}
+		{
+			std::lock_guard lock(m_deferred_mutex);
+			m_deferred_done.emplace_back(std::move(job.key), pipeline);
+		}
+		m_deferred_done_pending.store(true, std::memory_order_release);
+	}
+}
+
+void PipelineCache::DrainDeferredGraphicsPipelines() {
+	if (!m_deferred_done_pending.exchange(false, std::memory_order_acquire)) {
+		return;
+	}
+	std::vector<std::pair<GraphicsPipelineKey, Pipeline>> done;
+	{
+		std::lock_guard lock(m_deferred_mutex);
+		done.swap(m_deferred_done);
+	}
+	for (auto& [key, built] : done) {
+		m_deferred_pending.erase(key);
+		const bool inserted = m_graphics_pipelines.try_emplace(key, built).second;
+		if (inserted) {
+			CheckpointDriverCache();
+			continue;
+		}
+		m_graphics.device.destroyPipeline(built.pipeline, nullptr);
+		m_graphics.device.destroyPipelineLayout(built.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(built.descriptor_set_layout, nullptr);
+	}
+}
+
+void PipelineCache::StopDeferredPipelineWorker() {
+	{
+		std::lock_guard lock(m_deferred_mutex);
+		m_deferred_stop = true;
+		m_deferred_jobs.clear();
+	}
+	m_deferred_ready.notify_all();
+	if (m_deferred_thread.joinable()) {
+		m_deferred_thread.join();
+	}
+	DrainDeferredGraphicsPipelines();
+	m_deferred_pending.clear();
 }
 
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
