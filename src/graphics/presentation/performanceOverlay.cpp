@@ -208,7 +208,7 @@ void DrawStatStrip(const std::array<QuickStat, 3>& stats, float width, float sca
 	const float  rounding  = 8.0f * scale;
 	const ImVec2 start     = ImGui::GetCursorScreenPos();
 	auto*        draw      = ImGui::GetWindowDrawList();
-	const auto*  font      = ImGui::GetFont();
+	auto*        font      = ImGui::GetFont();
 	for (size_t i = 0; i < stats.size(); i++) {
 		const float  x = start.x + static_cast<float>(i) * (card_w + gap);
 		const ImVec2 min {x, start.y};
@@ -241,7 +241,7 @@ void DrawHero(const Stats& shown, float width, float scale) {
 	const float  rounding = 10.0f * scale;
 	const ImVec2 end {start.x + width, start.y + height};
 	auto*        draw = ImGui::GetWindowDrawList();
-	const auto*  font = ImGui::GetFont();
+	auto*        font = ImGui::GetFont();
 
 	draw->AddRectFilled(start, end, CARD_BG, rounding);
 	draw->AddRectFilled({start.x + rounding, start.y + 1.0f}, {end.x - rounding, start.y + 2.0f},
