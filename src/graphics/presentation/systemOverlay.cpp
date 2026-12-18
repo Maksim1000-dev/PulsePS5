@@ -1775,21 +1775,43 @@ struct SystemOverlay::Impl {
 		const auto   fade = [alpha](int r, int g, int b, int a) {
             return IM_COL32(r, g, b, static_cast<int>(static_cast<float>(a) * alpha));
 		};
-		draw->AddRectFilled({top_left.x + 3.0f, top_left.y + 5.0f},
-		                    {bottom_right.x + 3.0f, bottom_right.y + 5.0f}, fade(0, 0, 0, 90),
+		// Layered shadow, glass body and a grade-tinted accent stripe give the toast depth
+		// without stealing focus from gameplay.
+		draw->AddRectFilled({top_left.x + 4.0f, top_left.y + 9.0f},
+		                    {bottom_right.x + 4.0f, bottom_right.y + 9.0f}, fade(0, 0, 0, 70),
 		                    rounding);
-		draw->AddRectFilled(top_left, bottom_right, fade(24, 26, 32, 235), rounding);
-		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), rounding,
-		              ImDrawFlags_RoundCornersAll, 1.0f);
+		draw->AddRectFilled({top_left.x + 2.0f, top_left.y + 4.0f},
+		                    {bottom_right.x + 2.0f, bottom_right.y + 4.0f}, fade(0, 0, 0, 95),
+		                    rounding);
+		draw->AddRectFilled(top_left, bottom_right, fade(17, 22, 33, 244), rounding);
+		draw->AddRectFilled({top_left.x + rounding, top_left.y + 1.0f * screen_scale},
+		                    {bottom_right.x - rounding, top_left.y + 2.0f * screen_scale},
+		                    fade(160, 200, 255, 38));
+		const ImU32 accent =
+		    has_grade ? ImGui::GetColorU32(GRADE_COLORS[grade - 1], alpha) : fade(120, 170, 255, 210);
+		const ImU32 accent_border =
+		    has_grade ? ImGui::GetColorU32(GRADE_COLORS[grade - 1], alpha * 0.42f)
+		              : fade(140, 185, 255, 72);
+		draw->AddRect(top_left, bottom_right, accent_border, rounding,
+		              ImDrawFlags_RoundCornersAll, 1.2f);
+		draw->AddRectFilled({top_left.x + 1.5f * screen_scale, top_left.y + rounding},
+		                    {top_left.x + 4.5f * screen_scale, bottom_right.y - rounding}, accent,
+		                    1.5f * screen_scale);
 
 		const float text_left = top_left.x + text_offset;
 		if (trophy_notification_image != nullptr) {
 			const ImVec2 icon_min {top_left.x + pad, top_left.y + (height - icon_size) * 0.5f};
 			const ImVec2 icon_max {icon_min.x + icon_size, icon_min.y + icon_size};
+			draw->AddRectFilled({icon_min.x - 3.0f * screen_scale, icon_min.y - 3.0f * screen_scale},
+			                    {icon_max.x + 3.0f * screen_scale, icon_max.y + 3.0f * screen_scale},
+			                    ImGui::GetColorU32(
+			                        has_grade ? GRADE_COLORS[grade - 1] : IM_COL32(130, 180, 255, 255),
+			                        alpha * 0.2f),
+			                    11.0f * screen_scale);
 			draw->AddImageRounded(trophy_notification_image->GetTexRef(), icon_min, icon_max,
 			                      {0, 0}, {1, 1}, fade(255, 255, 255, 255), 8.0f * screen_scale);
-			draw->AddRect(icon_min, icon_max, fade(255, 255, 255, 40), 8.0f * screen_scale,
-			              ImDrawFlags_RoundCornersAll, 1.0f);
+			draw->AddRect(icon_min, icon_max, accent_border, 8.0f * screen_scale,
+			              ImDrawFlags_RoundCornersAll, 1.3f);
 		}
 
 		const float title_y = top_left.y + (height - block_height) * 0.5f;

@@ -4,211 +4,54 @@
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/performanceOverlayStats.h"
 #include "imgui.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
-#include <mutex>
+#include <limits>
 #include <optional>
-#include <span>
-#include <stop_token>
 #include <string>
-#include <thread>
 
 namespace Libs::Graphics {
 
 namespace {
 
-using Clock   = std::chrono::steady_clock;
-using Counter = Common::DebugCounters::Counter;
-using Peak    = Common::DebugCounters::Peak;
+using Counter = PerformanceStats::Counter;
+using Stats   = PerformanceStats::Snapshot;
+using PerformanceStats::FRAME_HISTORY;
 
-constexpr auto   REFRESH_INTERVAL  = std::chrono::seconds(1);
-constexpr size_t FRAME_HISTORY     = 120;
-constexpr float  FRAME_GRAPH_MS    = 50.0f;
-constexpr float  FRAME_TIME_GOOD   = 17.5f;
-constexpr float  FRAME_TIME_MEDIUM = 34.0f;
-constexpr size_t COUNTER_COUNT     = static_cast<size_t>(Counter::Count);
-constexpr auto   HITCH_WINDOW      = std::chrono::seconds(10);
-// At least 50 ms per hitch means at most 200 can finish in a ten-second window.
-constexpr size_t HITCH_HISTORY     = 256;
-
-using CounterTotals = std::array<uint64_t, COUNTER_COUNT>;
-
-CounterTotals ReadCounters() {
-	CounterTotals totals {};
-	for (size_t i = 0; i < totals.size(); i++) {
-		totals[i] = Common::DebugCounters::Get(static_cast<Counter>(i));
-	}
-	return totals;
-}
-
-struct Hitch {
-	Clock::time_point time {};
-	float             ms = 0.0f;
-	CounterTotals     deltas {};
-};
+constexpr float FRAME_GRAPH_MS    = 50.0f;
+constexpr float FRAME_TIME_GOOD   = 17.5f;
+constexpr float FRAME_TIME_MEDIUM = 34.0f;
 
 // Tables as wide as their columns; the default fills the window, which an auto-resizing
 // window then never shrinks.
 constexpr ImGuiTableFlags TABLE_FLAGS =
     ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX;
 
-constexpr ImU32 GOOD    = IM_COL32(96, 220, 120, 255);
-constexpr ImU32 MEDIUM  = IM_COL32(230, 195, 60, 255);
-constexpr ImU32 BAD     = IM_COL32(235, 80, 70, 255);
-constexpr ImU32 NEUTRAL = IM_COL32(160, 160, 160, 255);
+constexpr ImU32 GOOD    = IM_COL32(96, 220, 130, 255);
+constexpr ImU32 MEDIUM  = IM_COL32(238, 196, 72, 255);
+constexpr ImU32 BAD     = IM_COL32(242, 92, 84, 255);
+constexpr ImU32 NEUTRAL = IM_COL32(156, 168, 190, 255);
 
-struct FrameWindow {
-	std::array<float, FRAME_HISTORY> intervals_ms {};
-	size_t                           next         = 0;
-	size_t                           count        = 0;
-	uint32_t                         flips        = 0;
-	float                            max_ms       = 0.0f;
-	uint32_t                         guest_width  = 0;
-	uint32_t                         guest_height = 0;
-	Clock::time_point                last_flip    = {};
-	Clock::time_point                window_start = {};
-	CounterTotals                    flip_totals {};
-	float                            average_ms = 0.0f;
-	std::array<Hitch, HITCH_HISTORY> hitches {};
-	size_t                           next_hitch = 0;
-
-	void Record(Clock::time_point now, const CounterTotals& totals) {
-		if (window_start == Clock::time_point {}) {
-			window_start = now;
-		}
-		if (last_flip != Clock::time_point {}) {
-			const float ms     = std::chrono::duration<float, std::milli>(now - last_flip).count();
-			intervals_ms[next] = ms;
-			next               = (next + 1) % FRAME_HISTORY;
-			count              = std::min(count + 1, FRAME_HISTORY);
-			max_ms             = std::max(max_ms, ms);
-			if (average_ms > 0.0f && ms > 50.0f && ms >= 2.0f * average_ms) {
-				auto& hitch = hitches[next_hitch];
-				hitch.time  = now;
-				hitch.ms    = ms;
-				// Timers publish on completion; concurrent/nested work can overlap frames.
-				for (size_t i = 0; i < totals.size(); i++) {
-					hitch.deltas[i] = totals[i] - flip_totals[i];
-				}
-				next_hitch = (next_hitch + 1) % HITCH_HISTORY;
-			}
-			average_ms = average_ms > 0.0f ? average_ms * 0.95f + ms * 0.05f : ms;
-		}
-		flip_totals = totals;
-		last_flip   = now;
-		flips++;
-	}
-
-	size_t RecentHitches(Clock::time_point now) const {
-		return std::count_if(hitches.begin(), hitches.end(), [now](const Hitch& hitch) {
-			return hitch.ms > 0.0f && hitch.time <= now && now - hitch.time < HITCH_WINDOW;
-		});
-	}
-};
-
-// Shown values, recomputed once per refresh interval.
-struct Snapshot {
-	double                              fps          = 0.0;
-	double                              frame_ms     = 0.0;
-	double                              max_frame_ms = 0.0;
-	double                              low_fps      = 0.0; // From the 99th percentile.
-	double                              stalled_s    = 0.0;
-	uint32_t                            guest_width  = 0;
-	uint32_t                            guest_height = 0;
-	std::array<double, COUNTER_COUNT>   rates {};
-	std::array<uint64_t, COUNTER_COUNT> totals {};
-	CounterTotals                       deltas {};
-	uint32_t                            frame_count = 0;
-	size_t                              recent_hitches = 0;
-	Hitch                               last_hitch;
-	std::string                         hitch_activity;
-	uint64_t                            shader_compile_peak_ns  = 0;
-	uint64_t                            pipeline_create_peak_ns = 0;
-	Common::HostStats                   host;
-	std::optional<uint64_t>             device_memory;
-	uint64_t                            device_budget = 0;
-	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
-	uint32_t                                                   heap_count = 0;
-	std::array<float, FRAME_HISTORY>                           history {};
-	size_t                                                     history_count = 0;
-	Clock::time_point                                          sample_time {};
-	LibKernel::Memory::DebugStats                              guest_memory;
-};
-
-std::mutex            g_frame_mutex;
-FrameWindow           g_frames;
-std::atomic<uint64_t> g_generation {0};
-std::atomic<bool>     g_details {false};
-std::atomic<uint64_t> g_revision {0};
-
-std::mutex                  g_host_mutex;
-Common::HostStats           g_host_stats;
-uint64_t                    g_host_generation = 0;
-std::condition_variable_any g_sampler_wait;
-std::jthread                g_sampler;
-
-void SetOverlayEnabled(bool enabled) {
-	{
-		std::scoped_lock lock(g_host_mutex);
-		if (enabled) {
-			std::scoped_lock frame_lock(g_frame_mutex);
-			g_frames = {};
-			g_generation.fetch_add(1, std::memory_order_release);
-		}
-		Common::DebugCounters::SetEnabled(enabled);
-	}
-	g_sampler_wait.notify_all();
-}
-
-bool GuestStalled(Clock::time_point now) {
-	std::scoped_lock lock(g_frame_mutex);
-	return now - g_frames.last_flip >= REFRESH_INTERVAL;
-}
-
-// Host statistics can block for milliseconds (IOKit, thread enumeration), so sample them off
-// the present path. While the guest stops flipping (loading screens), ask for one repaint per
-// interval.
-void SamplerThread(const std::stop_token& stop) {
-	std::optional<Common::HostStatsSampler> sampler;
-	uint64_t                                sampled_generation = 0;
-	std::unique_lock                        lock(g_host_mutex);
-	while (!stop.stop_requested()) {
-		g_sampler_wait.wait(lock, stop, [] { return Common::DebugCounters::Enabled(); });
-		if (stop.stop_requested()) {
-			break;
-		}
-		const auto generation = g_generation.load(std::memory_order_acquire);
-		lock.unlock();
-		if (!sampler || generation != sampled_generation) {
-			sampler.emplace();
-			sampled_generation = generation;
-		}
-		auto stats = sampler->Sample();
-		lock.lock();
-		g_host_stats      = std::move(stats);
-		g_host_generation = generation;
-		if (Common::DebugCounters::Enabled() && GuestStalled(Clock::now())) {
-			g_revision.fetch_add(1, std::memory_order_acq_rel);
-		}
-		g_sampler_wait.wait_for(lock, stop, REFRESH_INTERVAL, [generation] {
-			return !Common::DebugCounters::Enabled() ||
-			       generation != g_generation.load(std::memory_order_acquire);
-		});
-	}
-}
-
-void EnsureSampler() {
-	static std::once_flag once;
-	std::call_once(once, [] { g_sampler = std::jthread(SamplerThread); });
-}
+// Glass panel palette shared by the summary cards and the frame graph.
+constexpr ImU32 TEXT_PRIMARY  = IM_COL32(240, 246, 255, 255);
+constexpr ImU32 TEXT_MUTED    = IM_COL32(152, 170, 200, 255);
+constexpr ImU32 TEXT_FAINT    = IM_COL32(106, 124, 156, 255);
+constexpr ImU32 SECTION_TEXT  = IM_COL32(182, 214, 255, 255);
+constexpr ImU32 ACCENT        = IM_COL32(88, 166, 255, 255);
+constexpr ImU32 CARD_BG       = IM_COL32(20, 31, 52, 216);
+constexpr ImU32 CARD_BORDER   = IM_COL32(108, 158, 242, 56);
+constexpr ImU32 GRAPH_BG      = IM_COL32(8, 13, 24, 190);
+constexpr ImU32 TRACK_BG      = IM_COL32(255, 255, 255, 24);
+constexpr ImU32 CPU_BAR       = IM_COL32(92, 166, 255, 255);
+constexpr ImU32 GPU_BAR       = IM_COL32(150, 130, 255, 255);
+constexpr ImU32 RAM_BAR       = IM_COL32(62, 206, 196, 255);
 
 ImU32 FrameTimeColor(double ms) {
 	if (ms <= FRAME_TIME_GOOD) {
@@ -260,18 +103,6 @@ std::string Percent(std::optional<double> value) {
 	return buffer;
 }
 
-void Row(const char* label, const std::string& value, std::optional<ImU32> color = std::nullopt) {
-	ImGui::TableNextRow();
-	ImGui::TableNextColumn();
-	ImGui::TextDisabled("%s", label);
-	ImGui::TableNextColumn();
-	if (color) {
-		ImGui::TextColored(Color(*color), "%s", value.c_str());
-	} else {
-		ImGui::TextUnformatted(value.c_str());
-	}
-}
-
 [[gnu::format(printf, 1, 2)]] std::string Fmt(const char* format, ...) {
 	char    buffer[128];
 	va_list args;
@@ -281,30 +112,227 @@ void Row(const char* label, const std::string& value, std::optional<ImU32> color
 	return buffer;
 }
 
+void Row(const char* label, const std::string& value, std::optional<ImU32> color = std::nullopt) {
+	ImGui::TableNextRow();
+	ImGui::TableNextColumn();
+	ImGui::PushStyleColor(ImGuiCol_Text, Color(TEXT_MUTED));
+	ImGui::TextUnformatted(label);
+	ImGui::PopStyleColor();
+	ImGui::TableNextColumn();
+	if (color) {
+		ImGui::TextColored(Color(*color), "%s", value.c_str());
+	} else {
+		ImGui::PushStyleColor(ImGuiCol_Text, Color(TEXT_PRIMARY));
+		ImGui::TextUnformatted(value.c_str());
+		ImGui::PopStyleColor();
+	}
+}
+
+void DrawSectionHeader(const char* title) {
+	const ImVec2 origin   = ImGui::GetCursorScreenPos();
+	const float  line_h   = ImGui::GetTextLineHeight();
+	auto*        draw     = ImGui::GetWindowDrawList();
+	draw->AddRectFilled({origin.x, origin.y + 2.0f}, {origin.x + 3.0f, origin.y + line_h - 2.0f},
+	                    ACCENT, 1.5f);
+	ImGui::Dummy({3.0f, line_h});
+	ImGui::SameLine(0.0f, 7.0f);
+	ImGui::PushStyleColor(ImGuiCol_Text, Color(SECTION_TEXT));
+	ImGui::TextUnformatted(title);
+	ImGui::PopStyleColor();
+	ImGui::Spacing();
+}
+
 bool BeginSection(const char* title) {
-	ImGui::SeparatorText(title);
+	DrawSectionHeader(title);
 	return ImGui::BeginTable(title, 2, TABLE_FLAGS);
 }
 
 void DrawFrameGraph(const std::array<float, FRAME_HISTORY>& history, size_t count, float width,
-                    float height) {
+                    float height, float scale) {
 	const ImVec2 origin = ImGui::GetCursorScreenPos();
 	auto*        draw   = ImGui::GetWindowDrawList();
-	draw->AddRectFilled(origin, {origin.x + width, origin.y + height}, IM_COL32(0, 0, 0, 90));
-	const auto y_of = [&](float ms) {
-		return origin.y + height - std::min(ms, FRAME_GRAPH_MS) / FRAME_GRAPH_MS * height;
+	const float  rounding = 8.0f * scale;
+	draw->AddRectFilled(origin, {origin.x + width, origin.y + height}, GRAPH_BG, rounding);
+
+	const float label_room = 24.0f * scale;
+	const float chart_right = origin.x + width - label_room;
+	const auto  y_of        = [&](float ms) {
+		const float fraction = std::clamp(ms, 0.0f, FRAME_GRAPH_MS) / FRAME_GRAPH_MS;
+		return origin.y + height - fraction * height;
 	};
-	for (const float reference: {1000.0f / 60.0f, 1000.0f / 30.0f}) {
-		draw->AddLine({origin.x, y_of(reference)}, {origin.x + width, y_of(reference)},
-		              IM_COL32(255, 255, 255, 45));
-	}
-	const float bar = width / static_cast<float>(FRAME_HISTORY);
+	const auto label = [&](float ms, const char* text) {
+		const float y = y_of(ms);
+		draw->AddLine({origin.x, y}, {chart_right, y}, IM_COL32(255, 255, 255, 34), 1.0f);
+		draw->AddText(ImGui::GetFont(), 8.5f * scale, {chart_right + 4.0f * scale,
+		                                               y - 5.0f * scale},
+		              TEXT_FAINT, text);
+	};
+	label(1000.0f / 60.0f, "60");
+	label(1000.0f / 30.0f, "30");
+	draw->AddLine({origin.x, origin.y + height - 0.5f}, {chart_right, origin.y + height - 0.5f},
+	              IM_COL32(255, 255, 255, 22), 1.0f);
+
+	const float bar = (chart_right - origin.x) / static_cast<float>(FRAME_HISTORY);
 	for (size_t i = 0; i < count; i++) {
 		const float ms = history[i];
-		const float x  = origin.x + width - static_cast<float>(count - i) * bar;
-		draw->AddRectFilled({x, y_of(ms)}, {x + std::max(bar - 1.0f, 1.0f), origin.y + height},
-		                    FrameTimeColor(ms));
+		const float x  = chart_right - static_cast<float>(count - i) * bar;
+		const ImU32 color = FrameTimeColor(ms);
+		draw->AddRectFilled({x, y_of(ms)}, {x + std::max(bar - 1.0f, 1.0f), origin.y + height - 1.0f},
+		                    color, std::min(1.8f * scale, bar * 0.5f));
 	}
+	if (count == 0) {
+		const char*  hint = "collecting frame times";
+		const float  size = 9.5f * scale;
+		const ImVec2 text_size =
+		    ImGui::GetFont()->CalcTextSizeA(size, std::numeric_limits<float>::max(), 0.0f, hint);
+		draw->AddText(ImGui::GetFont(), size,
+		              {origin.x + (width - text_size.x) * 0.5f,
+		               origin.y + (height - text_size.y) * 0.5f},
+		              TEXT_FAINT, hint);
+	}
+	draw->AddRect(origin, {origin.x + width, origin.y + height}, CARD_BORDER, rounding, 0, 1.0f);
+	ImGui::Dummy({width, height});
+}
+
+struct QuickStat {
+	const char* label;
+	std::string value;
+	double      fraction = 0.0;
+	ImU32       color    = ACCENT;
+};
+
+void DrawStatStrip(const std::array<QuickStat, 3>& stats, float width, float scale) {
+	const float  gap       = 6.0f * scale;
+	const float  card_w    = (width - 2.0f * gap) / 3.0f;
+	const float  card_h    = 46.0f * scale;
+	const float  rounding  = 8.0f * scale;
+	const ImVec2 start     = ImGui::GetCursorScreenPos();
+	auto*        draw      = ImGui::GetWindowDrawList();
+	const auto*  font      = ImGui::GetFont();
+	for (size_t i = 0; i < stats.size(); i++) {
+		const float  x = start.x + static_cast<float>(i) * (card_w + gap);
+		const ImVec2 min {x, start.y};
+		const ImVec2 max {x + card_w, start.y + card_h};
+		draw->AddRectFilled(min, max, CARD_BG, rounding);
+		draw->AddRect(min, max, CARD_BORDER, rounding, 0, 1.0f);
+		draw->AddText(font, 8.5f * scale, {x + 8.0f * scale, start.y + 6.0f * scale},
+		              TEXT_FAINT, stats[i].label);
+		draw->AddText(font, 13.5f * scale, {x + 8.0f * scale, start.y + 17.0f * scale},
+		              TEXT_PRIMARY, stats[i].value.c_str());
+		const float track_y = start.y + card_h - 8.0f * scale;
+		const float track_x = x + 8.0f * scale;
+		const float track_w = card_w - 16.0f * scale;
+		draw->AddRectFilled({track_x, track_y}, {track_x + track_w, track_y + 2.5f * scale},
+		                    TRACK_BG, 1.5f * scale);
+		const float fill = std::clamp(static_cast<float>(stats[i].fraction), 0.0f, 1.0f);
+		if (fill > 0.0f) {
+			draw->AddRectFilled({track_x, track_y},
+			                    {track_x + std::max(track_w * fill, 2.0f * scale),
+			                     track_y + 2.5f * scale},
+			                    stats[i].color, 1.5f * scale);
+		}
+	}
+	ImGui::Dummy({width, card_h});
+}
+
+void DrawHero(const Stats& shown, float width, float scale) {
+	const ImVec2 start    = ImGui::GetCursorScreenPos();
+	const float  height   = 74.0f * scale;
+	const float  rounding = 10.0f * scale;
+	const ImVec2 end {start.x + width, start.y + height};
+	auto*        draw = ImGui::GetWindowDrawList();
+	const auto*  font = ImGui::GetFont();
+
+	draw->AddRectFilled(start, end, CARD_BG, rounding);
+	draw->AddRectFilled({start.x + rounding, start.y + 1.0f}, {end.x - rounding, start.y + 2.0f},
+	                    IM_COL32(145, 195, 255, 46));
+	draw->AddRect(start, end, CARD_BORDER, rounding, 0, 1.0f);
+	draw->AddRectFilled({start.x + 1.0f, start.y + 12.0f * scale},
+	                    {start.x + 4.0f * scale, end.y - 12.0f * scale}, ACCENT, 2.0f * scale);
+
+	const float pad = 13.0f * scale;
+	draw->AddText(font, 8.5f * scale, {start.x + pad + 2.0f * scale, start.y + 8.0f * scale},
+	              TEXT_FAINT, "PERFORMANCE");
+
+	std::string chip;
+	ImU32       chip_color  = NEUTRAL;
+	ImU32       chip_bg     = IM_COL32(255, 255, 255, 16);
+	ImU32       chip_border = IM_COL32(255, 255, 255, 38);
+	if (shown.stalled_s >= 1.0) {
+		chip        = Fmt("STALLED %.0fs", shown.stalled_s);
+		chip_color  = BAD;
+		chip_bg     = IM_COL32(242, 92, 84, 34);
+		chip_border = IM_COL32(242, 92, 84, 110);
+	} else if (shown.fps > 0.0) {
+		if (shown.recent_hitches > 0) {
+			chip        = "HITCHES";
+			chip_color  = MEDIUM;
+			chip_bg     = IM_COL32(238, 196, 72, 30);
+			chip_border = IM_COL32(238, 196, 72, 100);
+		} else {
+			chip        = "LIVE";
+			chip_color  = GOOD;
+			chip_bg     = IM_COL32(96, 220, 130, 30);
+			chip_border = IM_COL32(96, 220, 130, 100);
+		}
+	} else {
+		chip = "IDLE";
+	}
+	const float  chip_font = 8.5f * scale;
+	const ImVec2 chip_text =
+	    font->CalcTextSizeA(chip_font, std::numeric_limits<float>::max(), 0.0f, chip.c_str());
+	const float chip_h = 18.0f * scale;
+	const float chip_w = chip_text.x + 19.0f * scale;
+	const float chip_x = end.x - pad - chip_w;
+	const float chip_y = start.y + 8.0f * scale;
+	draw->AddRectFilled({chip_x, chip_y}, {chip_x + chip_w, chip_y + chip_h}, chip_bg,
+	                    chip_h * 0.5f);
+	draw->AddRect({chip_x, chip_y}, {chip_x + chip_w, chip_y + chip_h}, chip_border,
+	              chip_h * 0.5f, 0, 1.0f);
+	draw->AddCircleFilled({chip_x + 8.0f * scale, chip_y + chip_h * 0.5f}, 2.2f * scale,
+	                      chip_color);
+	draw->AddText(font, chip_font,
+	              {chip_x + 13.0f * scale, chip_y + (chip_h - chip_text.y) * 0.5f}, chip_color,
+	              chip.c_str());
+
+	char fps_buffer[32];
+	if (shown.fps > 0.0) {
+		std::snprintf(fps_buffer, sizeof(fps_buffer), "%.1f", shown.fps);
+	} else {
+		std::snprintf(fps_buffer, sizeof(fps_buffer), "--");
+	}
+	const float  fps_size  = 29.0f * scale;
+	const ImU32  fps_color = shown.fps > 0.0 ? FrameTimeColor(shown.frame_ms) : TEXT_FAINT;
+	const float  fps_x     = start.x + pad + 2.0f * scale;
+	const float  fps_y     = start.y + 24.0f * scale;
+	const ImVec2 fps_text =
+	    font->CalcTextSizeA(fps_size, std::numeric_limits<float>::max(), 0.0f, fps_buffer);
+	draw->AddText(font, fps_size, {fps_x, fps_y}, fps_color, fps_buffer);
+	draw->AddText(font, 9.5f * scale,
+	              {fps_x + fps_text.x + 5.0f * scale, fps_y + fps_text.y - 15.0f * scale},
+	              TEXT_MUTED, "FPS");
+
+	char frame_buffer[32];
+	if (shown.fps > 0.0) {
+		std::snprintf(frame_buffer, sizeof(frame_buffer), "%.1f ms", shown.frame_ms);
+	} else {
+		std::snprintf(frame_buffer, sizeof(frame_buffer), "-- ms");
+	}
+	const float  right_x   = end.x - pad;
+	const float  frame_font = 15.0f * scale;
+	const ImVec2 frame_text =
+	    font->CalcTextSizeA(frame_font, std::numeric_limits<float>::max(), 0.0f, frame_buffer);
+	draw->AddText(font, frame_font, {right_x - frame_text.x, start.y + 29.0f * scale},
+	              TEXT_PRIMARY, frame_buffer);
+	const std::string low_text = shown.low_fps > 0.0
+	                                 ? Fmt("1%% LOW  %.1f", shown.low_fps)
+	                                 : std::string("1% LOW  --");
+	const ImVec2 low_size =
+	    font->CalcTextSizeA(8.5f * scale, std::numeric_limits<float>::max(), 0.0f, low_text.c_str());
+	draw->AddText(font, 8.5f * scale,
+	              {right_x - low_size.x, start.y + 50.0f * scale},
+	              TEXT_MUTED, low_text.c_str());
+
 	ImGui::Dummy({width, height});
 }
 
@@ -359,20 +387,20 @@ const char* PresentModeName(Config::PresentMode mode) {
 	return "?";
 }
 
-double Rate(const Snapshot& shown, Counter counter) {
+double Rate(const Stats& shown, Counter counter) {
 	return shown.rates[static_cast<size_t>(counter)];
 }
 
-uint64_t Total(const Snapshot& shown, Counter counter) {
+uint64_t Total(const Stats& shown, Counter counter) {
 	return shown.totals[static_cast<size_t>(counter)];
 }
 
-void TransferRow(const Snapshot& shown, const char* label, Counter upload, Counter download) {
+void TransferRow(const Stats& shown, const char* label, Counter upload, Counter download) {
 	Row(label,
 	    Throughput(Rate(shown, upload)) + " up / " + Throughput(Rate(shown, download)) + " down");
 }
 
-void GpuActivityRows(const Snapshot& shown) {
+void GpuActivityRows(const Stats& shown) {
 	const auto draws = Rate(shown, Counter::Draws);
 	Row("Draw calls", Fmt("%.0f/frame  %.0f/s", draws / std::max(shown.fps, 1.0), draws));
 	// Includes present pacing waits, so a high value alone is not a stall.
@@ -385,7 +413,7 @@ void GpuActivityRows(const Snapshot& shown) {
 	Row("DCC/CMASK GPU checks", Fmt("%.0f/s", Rate(shown, Counter::ColorMetadataChecks)));
 }
 
-void CompilationRows(const Snapshot& shown) {
+void CompilationRows(const Stats& shown) {
 	const auto row = [&](const char* label, Counter count_counter, Counter duration_counter,
 	                     uint64_t peak_ns) {
 		const auto count = Total(shown, count_counter);
@@ -403,14 +431,14 @@ void CompilationRows(const Snapshot& shown) {
 	    shown.pipeline_create_peak_ns);
 }
 
-void FrameTimingRows(const Snapshot& shown) {
+void FrameTimingRows(const Stats& shown) {
 	const auto ms = [&](Counter counter) {
 		return static_cast<double>(shown.deltas[static_cast<size_t>(counter)]) / 1e6;
 	};
 	const auto row = [&](const char* label, double first, double second) {
 		Row(label, shown.frame_count > 0
 		               ? Fmt("%.1f / %.1f", first / shown.frame_count, second / shown.frame_count)
-					   : std::string("n/a"));
+		               : std::string("n/a"));
 	};
 	row("Guest GPU / compile", ms(Counter::GpuThreadBusyNs),
 	    ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs));
@@ -418,97 +446,35 @@ void FrameTimingRows(const Snapshot& shown) {
 	row("Acquire / overlay", ms(Counter::PresentAcquireNs), ms(Counter::OverlayNs));
 }
 
-std::string HitchActivity(const Hitch& hitch) {
-	const auto delta = [&](Counter counter) {
-		return static_cast<double>(hitch.deltas[static_cast<size_t>(counter)]);
-	};
-	const auto ms = [&](Counter counter) { return delta(counter) / 1e6; };
-	struct Activity {
-		const char* name;
-		double      ms;
-	};
-	std::array activity {
-	    Activity {"compile", ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs)},
-	    Activity {"GPU wait", ms(Counter::GpuWaitNs)},
-	    Activity {"readback", ms(Counter::ColorMetadataReadbackNs)},
-	    Activity {"acquire", ms(Counter::PresentAcquireNs)},
-	    Activity {"overlay", ms(Counter::OverlayNs)},
-	    Activity {"other present",
-		          std::max(0.0, ms(Counter::PresentNs) - ms(Counter::PresentAcquireNs) -
-		                            ms(Counter::OverlayNs))}};
-	std::partial_sort(activity.begin(), activity.begin() + 2, activity.end(),
-	                  [](const Activity& a, const Activity& b) { return a.ms > b.ms; });
-	std::string text;
-	size_t      count = 0;
-	const auto  add   = [&](bool include, const std::string& hint) {
-		if (include && count < 2) {
-			text += (count++ == 0 ? "" : ", ") + hint;
-		}
-	};
-	for (const auto& item: std::span(activity).first<2>()) {
-		add(item.ms >= std::max(1.0, hitch.ms * 0.1), Fmt("%s %.0f ms", item.name, item.ms));
-	}
-	const double uploads =
-	    (delta(Counter::TextureUploadBytes) + delta(Counter::BufferUploadBytes)) /
-	    (1024.0 * 1024.0);
-	const double reads = delta(Counter::GuestFileReadBytes) / (1024.0 * 1024.0);
-	add(delta(Counter::SwapchainRecreations) > 0, "swapchain rebuild");
-	add(uploads >= 8.0, Fmt("uploads %.0f MB", uploads));
-	add(reads >= 1.0, Fmt("file reads %.0f MB", reads));
-	if (text.empty()) {
-		add(ms(Counter::GpuThreadBusyNs) >= std::max(1.0, hitch.ms * 0.1),
-		    Fmt("guest GPU %.0f ms", ms(Counter::GpuThreadBusyNs)));
-	}
-	return text.empty() ? "no clear activity" : text;
-}
-
-void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point now,
-             uint64_t generation) {
-	const double seconds = shown.sample_time == Clock::time_point {}
-	                           ? 0.0
-	                           : std::chrono::duration<double>(now - shown.sample_time).count();
-	for (size_t i = 0; i < COUNTER_COUNT; i++) {
-		const auto value = Common::DebugCounters::Get(static_cast<Counter>(i));
-		shown.deltas[i] = seconds > 0.0 ? value - shown.totals[i] : 0;
-		shown.rates[i] =
-		    seconds > 0.0 ? static_cast<double>(shown.deltas[i]) / seconds : 0.0;
-		shown.totals[i] = value;
-	}
-	if (seconds <= 0.0) {
-		shown.frame_count = 0;
-	}
-	shown.shader_compile_peak_ns  = Common::DebugCounters::Get(Peak::ShaderCompileNs);
-	shown.pipeline_create_peak_ns = Common::DebugCounters::Get(Peak::PipelineCreateNs);
-	shown.sample_time             = now;
-	{
-		std::scoped_lock lock(g_host_mutex);
-		if (g_host_generation == generation) {
-			shown.host = g_host_stats;
-		}
-	}
-	shown.heap_count = graphics.GetHeapUsage(shown.heaps);
-	shown.device_memory =
-	    graphics.CanReportMemoryUsage() ? std::optional<uint64_t>(0) : std::nullopt;
-	shown.device_budget = 0;
-	const bool discrete =
-	    graphics.GetPhysicalDeviceProperties().deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
-	for (uint32_t i = 0; i < shown.heap_count; i++) {
-		const auto& heap = shown.heaps[i];
-		if (shown.device_memory && (!discrete || heap.device_local)) {
-			*shown.device_memory += heap.usage;
-			shown.device_budget += heap.budget;
-		}
-	}
-	if (g_details.load(std::memory_order_acquire)) {
-		shown.guest_memory = LibKernel::Memory::GetDebugStats();
-	}
-}
-
-void DrawCompact(const Snapshot& shown) {
-	if (!ImGui::BeginTable("##performance", 2, TABLE_FLAGS)) {
+void DrawCompact(const Stats& shown, float width, float scale) {
+	const auto& host = shown.host;
+	const double cpu_fraction =
+	    host.process_cpu_percent ? *host.process_cpu_percent / 100.0 : 0.0;
+	const double gpu_fraction = host.gpu_percent ? *host.gpu_percent / 100.0 : 0.0;
+	const double ram_fraction =
+	    host.process_memory && host.system_memory_total && *host.system_memory_total != 0
+	        ? static_cast<double>(*host.process_memory) /
+	              static_cast<double>(*host.system_memory_total)
+	        : 0.0;
+	const std::array<QuickStat, 3> stats {{
+	    {"CPU", host.process_cpu_percent ? Fmt("%.0f%%", *host.process_cpu_percent)
+	                                     : std::string("n/a"),
+	     cpu_fraction, host.process_cpu_percent
+	                       ? LevelColor(*host.process_cpu_percent, 75.0, 92.0)
+	                       : CPU_BAR},
+	    {"GPU", Percent(host.gpu_percent), gpu_fraction,
+	     host.gpu_percent ? LevelColor(*host.gpu_percent, 80.0, 95.0) : GPU_BAR},
+	    {"RAM", Bytes(host.process_memory), ram_fraction,
+	     host.process_memory && host.system_memory_total
+	         ? LevelColor(ram_fraction * 100.0, 78.0, 92.0)
+	         : RAM_BAR},
+	}};
+	DrawStatStrip(stats, width, scale);
+	ImGui::Spacing();
+	DrawSectionHeader("Telemetry");
+	if (!ImGui::BeginTable("##compact", 2, TABLE_FLAGS)) {
 		return;
 	}
-	const auto& host = shown.host;
 	if (shown.max_frame_ms > 0.0) {
 		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
 	}
@@ -533,7 +499,7 @@ void DrawCompact(const Snapshot& shown) {
 	ImGui::EndTable();
 }
 
-void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
+void DrawFramesAndCpu(const Stats& shown, vk::Extent2D extent) {
 	const auto& host = shown.host;
 	if (BeginSection("Frames")) {
 		if (shown.low_fps > 0.0) {
@@ -611,7 +577,7 @@ std::string GpuName(const Common::HostStats& host, const GraphicContext& graphic
 	                      : host.gpu_model;
 }
 
-void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
+void DrawGpu(const Stats& shown, const GraphicContext& graphics) {
 	const auto& host = shown.host;
 	if (BeginSection("GPU")) {
 		Row("Device", GpuName(host, graphics));
@@ -645,7 +611,9 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 		FrameTimingRows(shown);
 		ImGui::EndTable();
 	}
-	ImGui::TextDisabled("Host time; scopes overlap");
+	ImGui::PushStyleColor(ImGuiCol_Text, Color(TEXT_FAINT));
+	ImGui::TextUnformatted("Host time; scopes overlap");
+	ImGui::PopStyleColor();
 	if (BeginSection("GPU memory")) {
 		if (shown.device_memory) {
 			const double share = shown.device_budget != 0
@@ -671,7 +639,7 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 	}
 }
 
-void DrawMemoryAndIo(const Snapshot& shown) {
+void DrawMemoryAndIo(const Stats& shown) {
 	const auto& host  = shown.host;
 	const auto& guest = shown.guest_memory;
 	if (BeginSection("PS5 memory")) {
@@ -746,123 +714,61 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 } // namespace
 
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
-	if (!Common::DebugCounters::Enabled()) {
-		return;
-	}
-	std::scoped_lock lock(g_frame_mutex);
-	g_frames.Record(Clock::now(), ReadCounters());
-	g_frames.guest_width  = guest_width;
-	g_frames.guest_height = guest_height;
+	PerformanceStats::RecordFlip(guest_width, guest_height);
 }
 
 bool PerformanceOverlayEnabled() noexcept {
-	return Common::DebugCounters::Enabled();
+	return PerformanceStats::Enabled();
 }
 
 void TogglePerformanceOverlay() noexcept {
-	SetOverlayEnabled(!Common::DebugCounters::Enabled());
-	g_revision.fetch_add(1, std::memory_order_acq_rel);
+	PerformanceStats::Toggle();
 }
 
 void TogglePerformanceOverlayDetails() noexcept {
-	if (Common::DebugCounters::Enabled()) {
-		g_details.store(!g_details.load(std::memory_order_acquire), std::memory_order_release);
-	} else {
-		g_details.store(true, std::memory_order_release);
-		SetOverlayEnabled(true);
-	}
-	g_revision.fetch_add(1, std::memory_order_acq_rel);
+	PerformanceStats::ToggleDetails();
 }
 
 uint64_t PerformanceOverlayRevision() noexcept {
-	return g_revision.load(std::memory_order_acquire);
+	return PerformanceStats::Revision();
 }
 
 float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent) {
 	if (!PerformanceOverlayEnabled()) {
 		return 0.0f;
 	}
-	EnsureSampler();
-
-	static Snapshot shown;
-	static uint64_t shown_generation = 0;
-	static bool     shown_details    = false;
-	const auto      generation       = g_generation.load(std::memory_order_acquire);
-	const bool      details          = g_details.load(std::memory_order_acquire);
-	const auto      now              = Clock::now();
-	if (generation != shown_generation) {
-		shown            = {};
-		shown_generation = generation;
-	}
-	if (shown.sample_time == Clock::time_point {} || now - shown.sample_time >= REFRESH_INTERVAL ||
-	    details != shown_details) {
-		{
-			std::scoped_lock lock(g_frame_mutex);
-			auto&            frames = g_frames;
-			shown.history_count     = frames.count;
-			for (size_t i = 0; i < frames.count; i++) {
-				shown.history[i] =
-				    frames.intervals_ms[(frames.next + FRAME_HISTORY - frames.count + i) %
-				                        FRAME_HISTORY];
-			}
-			if (frames.window_start == Clock::time_point {}) {
-				frames.window_start = now;
-			}
-			const double seconds = std::chrono::duration<double>(now - frames.window_start).count();
-			shown.fps            = seconds > 0.0 ? frames.flips / seconds : 0.0;
-			shown.frame_ms       = frames.flips > 0 ? seconds * 1000.0 / frames.flips : 0.0;
-			shown.max_frame_ms   = frames.max_ms;
-			shown.frame_count    = frames.flips;
-			shown.recent_hitches = frames.RecentHitches(now);
-			shown.last_hitch = frames.hitches[(frames.next_hitch + HITCH_HISTORY - 1) % HITCH_HISTORY];
-			shown.stalled_s   = frames.last_flip == Clock::time_point {}
-			                        ? 0.0
-			                        : std::chrono::duration<double>(now - frames.last_flip).count();
-			shown.guest_width = frames.guest_width;
-			shown.guest_height  = frames.guest_height;
-			frames.flips        = 0;
-			frames.max_ms       = 0.0f;
-			frames.window_start = now;
-		}
-		shown.hitch_activity = HitchActivity(shown.last_hitch);
-		shown_details = details;
-		if (shown.history_count > 0) {
-			auto       sorted     = shown.history;
-			const auto end        = sorted.begin() + shown.history_count;
-			const auto percentile = sorted.begin() + shown.history_count * 99 / 100;
-			std::nth_element(sorted.begin(), percentile, end);
-			shown.low_fps = *percentile > 0.0f ? 1000.0 / *percentile : 0.0;
-		}
-		Refresh(shown, graphics, now, generation);
-	}
+	const auto& shown   = PerformanceStats::GetSnapshot(graphics);
+	const bool  details = PerformanceStats::DetailsEnabled();
 
 	const float scale = std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f,
 	                                        static_cast<float>(extent.height) / 1080.0f),
 	                               0.75f, 1.5f);
+	const float content_width = (details ? 344.0f : 276.0f) * scale;
 	ImGui::SetNextWindowPos({static_cast<float>(extent.width) - 12.0f * scale, 12.0f * scale},
 	                        ImGuiCond_Always, {1.0f, 0.0f});
-	ImGui::SetNextWindowBgAlpha(details ? 0.82f : 0.72f);
 	constexpr ImGuiWindowFlags FLAGS =
 	    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
 	    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
 	    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
 	    ImGuiWindowFlags_AlwaysAutoResize;
-	ImGui::PushFont(nullptr, (details ? 13.0f : 15.0f) * scale);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10.0f * scale, 8.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 2.0f * scale});
-	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 1.0f * scale});
+	ImGui::PushFont(nullptr, (details ? 13.0f : 14.0f) * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f * scale);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, 10.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 5.0f * scale});
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 2.0f * scale});
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, Color(IM_COL32(12, 18, 31, 234)));
+	ImGui::PushStyleColor(ImGuiCol_Border, Color(IM_COL32(110, 160, 242, 72)));
+	ImGui::PushStyleColor(ImGuiCol_Text, Color(TEXT_PRIMARY));
+	ImGui::PushStyleColor(ImGuiCol_TextDisabled, Color(TEXT_MUTED));
+	ImGui::PushStyleColor(ImGuiCol_Separator, Color(CARD_BORDER));
+	ImGui::PushStyleColor(ImGuiCol_TableBorderLight, Color(IM_COL32(255, 255, 255, 12)));
+	float bottom = 0.0f;
 	if (ImGui::Begin("##kyty_performance_overlay", nullptr, FLAGS)) {
-		if (shown.fps > 0.0) {
-			ImGui::TextColored(Color(FrameTimeColor(shown.frame_ms)), "%.1f FPS   %.1f ms",
-			                   shown.fps, shown.frame_ms);
-		} else if (shown.stalled_s >= 1.0) {
-			ImGui::TextColored(Color(BAD), "No frames for %.0f s", shown.stalled_s);
-		} else {
-			ImGui::TextDisabled("Waiting for frames");
-		}
-		DrawFrameGraph(shown.history, shown.history_count, (details ? 330.0f : 260.0f) * scale,
-		               46.0f * scale);
+		DrawHero(shown, content_width, scale);
+		DrawSectionHeader("Frame time");
+		DrawFrameGraph(shown.history, shown.history_count, content_width,
+		               (details ? 68.0f : 54.0f) * scale, scale);
 		if (details) {
 			// Three columns keep the detailed panel within a 720p window.
 			if (ImGui::BeginTable("##details", 3, TABLE_FLAGS)) {
@@ -876,18 +782,24 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 				ImGui::EndTable();
 			}
 		} else {
-			DrawCompact(shown);
+			ImGui::Spacing();
+			DrawCompact(shown, content_width, scale);
 		}
+		ImGui::Spacing();
+		ImGui::PushStyleColor(ImGuiCol_Text, Color(TEXT_FAINT));
 #if defined(__APPLE__)
-		ImGui::TextDisabled(details ? "Cmd+Shift+P compact   Cmd+P hide"
-		                            : "Cmd+Shift+P details   Cmd+P hide");
+		ImGui::TextUnformatted(details ? "Cmd+Shift+P  Compact     Cmd+P  Hide"
+		                               : "Cmd+Shift+P  Details     Cmd+P  Hide");
 #else
-		ImGui::TextDisabled(details ? "Shift+F2 compact   F2 hide" : "Shift+F2 details   F2 hide");
+		ImGui::TextUnformatted(details ? "Shift+F2  Compact     F2  Hide"
+		                               : "Shift+F2  Details     F2  Hide");
 #endif
+		ImGui::PopStyleColor();
+		bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
 	}
-	const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
 	ImGui::End();
-	ImGui::PopStyleVar(4);
+	ImGui::PopStyleColor(6);
+	ImGui::PopStyleVar(5);
 	ImGui::PopFont();
 	return bottom;
 }

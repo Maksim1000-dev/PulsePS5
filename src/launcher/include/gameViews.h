@@ -3,11 +3,14 @@
 
 #include "gameContent.h"
 
+#include <QBrush>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QLinearGradient>
 #include <QListView>
 #include <QPaintEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPalette>
 #include <QPixmap>
 #include <QResizeEvent>
@@ -54,13 +57,26 @@ protected:
 
 	void paintEvent(QPaintEvent* event) override {
 		QPainter painter(this);
-		auto     overlay = palette().color(QPalette::Base);
+		painter.setRenderHint(QPainter::SmoothPixmapTransform);
 		if (!m_scaled.isNull()) {
 			painter.drawPixmap((width() - m_scaled.width()) / 2, (height() - m_scaled.height()) / 2,
 			                   m_scaled);
-			overlay.setAlpha(160);
 		}
-		painter.fillRect(event->rect(), overlay);
+		// A soft vertical scrim keeps the top toolbar and bottom cards readable without
+		// hiding the selected game's artwork. The alpha stays modest so the art still reads.
+		const auto           base  = palette().color(QPalette::Base);
+		const bool           dark  = base.lightness() < 128;
+		QLinearGradient      shade(0, 0, 0, std::max(1, height()));
+		QColor               top    = base;
+		QColor               bottom = base;
+		QColor               middle = base;
+		top.setAlpha(dark ? 128 : 108);
+		middle.setAlpha(dark ? 165 : 134);
+		bottom.setAlpha(dark ? 196 : 160);
+		shade.setColorAt(0.0, top);
+		shade.setColorAt(0.55, middle);
+		shade.setColorAt(1.0, bottom);
+		painter.fillRect(event->rect(), QBrush(shade));
 	}
 
 private:
@@ -137,27 +153,53 @@ public:
 		auto panel      = QGuiApplication::palette().color(QPalette::Window);
 		auto text_color = option.palette.color(QPalette::Text);
 		const bool selected = option.state.testFlag(QStyle::State_Selected);
-		panel.setAlpha(selected ? 238 : 210);
+		const bool hovered  = option.state.testFlag(QStyle::State_MouseOver);
+		panel.setAlpha(selected ? 240 : hovered ? 232 : 224);
 		const QRectF card = QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5);
+		constexpr qreal RADIUS = 8.0;
 		painter->save();
 		painter->setRenderHint(QPainter::Antialiasing);
 
+		// Soft depth under the glass card.
+		painter->setPen(Qt::NoPen);
+		painter->setBrush(QColor(0, 0, 0, selected ? 64 : hovered ? 48 : 36));
+		painter->drawRoundedRect(card.translated(0.0, 2.0), RADIUS, RADIUS);
+
 		if (selected) {
 			// A soft blue halo and a crisp blue outline mark the selected card.
-			painter->setPen(Qt::NoPen);
-			painter->setBrush(QColor(58, 132, 255, 40));
-			painter->drawRoundedRect(card.adjusted(-3, -3, 3, 3), 9, 9);
-			painter->setBrush(QColor(58, 132, 255, 70));
-			painter->drawRoundedRect(card.adjusted(-1, -1, 1, 1), 7, 7);
+			painter->setBrush(QColor(58, 132, 255, 42));
+			painter->drawRoundedRect(card.adjusted(-3, -3, 3, 3), RADIUS + 2, RADIUS + 2);
+			painter->setBrush(QColor(58, 132, 255, 78));
+			painter->drawRoundedRect(card.adjusted(-1, -1, 1, 1), RADIUS + 1, RADIUS + 1);
+		} else if (hovered) {
+			painter->setBrush(QColor(58, 132, 255, 28));
+			painter->drawRoundedRect(card.adjusted(-2, -2, 2, 2), RADIUS + 1, RADIUS + 1);
 		}
 
-		painter->setPen(QPen(selected ? QColor(86, 157, 255) : QColor(255, 255, 255, 30), 1));
+		const QColor border =
+		    selected ? QColor(92, 164, 255)
+		             : hovered
+		                 ? QColor(92, 164, 255, 150)
+		                 : QColor(text_color.red(), text_color.green(), text_color.blue(), 44);
+		painter->setPen(QPen(border, 1.0));
 		painter->setBrush(panel);
-		painter->drawRoundedRect(card, 6, 6);
+		painter->drawRoundedRect(card, RADIUS, RADIUS);
+		painter->setPen(QPen(QColor(255, 255, 255, selected ? 34 : 22), 1.0));
+		painter->drawLine(QPointF(card.left() + RADIUS + 2, card.top() + 1.5),
+		                  QPointF(card.right() - RADIUS - 2, card.top() + 1.5));
 
 		const QRect cover(option.rect.topLeft() + QPoint(CARD_PADDING, CARD_PADDING),
 		                  option.decorationSize);
+		QPainterPath cover_clip;
+		cover_clip.addRoundedRect(QRectF(cover).adjusted(0.5, 0.5, -0.5, -0.5), 5.0, 5.0);
+		painter->save();
+		painter->setClipPath(cover_clip);
 		index.data(Qt::DecorationRole).value<QIcon>().paint(painter, cover);
+		painter->restore();
+		painter->setPen(QPen(QColor(text_color.red(), text_color.green(), text_color.blue(), 48),
+		                     1.0));
+		painter->setBrush(Qt::NoBrush);
+		painter->drawRoundedRect(QRectF(cover).adjusted(0.5, 0.5, -0.5, -0.5), 5.0, 5.0);
 		if (index.data(Qt::UserRole).toBool()) {
 			PaintProBadge(painter, cover, option.font, QStringLiteral("PS5 PRO"));
 		}
